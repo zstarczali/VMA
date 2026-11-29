@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Nyelvi kézikönyv · 2.6.0-s verzió**
+**Nyelvi kézikönyv · 2.6.1-es verzió**
 
 A VMA a [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) 6502 / 6510 assemblere — az Expert mód
 nyelve, és az a szöveg, amiként a blokkprogramok leíródnak. Ez a kézikönyv a nyelvet írja le; a szerkesztő, a
@@ -2516,7 +2516,7 @@ A9 xx   LDA #speed_byte
 *(2.6)* Ellenőrzi az **Ultimate 64 / C64 Ultimate turbót**: be vannak-e kapcsolva a turbóregiszterek, és tényleg fut-e már a `$D031`-ben (`TURBO_SET`) beállított sebesség. A turbóregiszterek csak akkor válaszolnak, ha a menüben az **U64 Specific Settings → Turbo Control** értéke *C64U / U64 Turbo Registers*; ha pedig a firmware indítja a programot (`run_prg`, a menü, a VA Ultimate futtatási módjai), még kb. egy másodpercig 1 MHz-en tartja a CPU-t, bármi van a `$D031`-ben.
 
 1. A `$D031`-be `$01`-et, majd `$00`-t ír, és visszaolvassa (turbóregiszterek nélkül `$FF`-et ad), utána visszaírja a régi értéket.
-2. Ha az 1 MHz-nél nagyobb sebesség, megvárja, amíg az tényleg megjön, legfeljebb 250 képkockáig (~5 mp): hány kört fut egy rövid ciklus a 100. raszter sorban (1 MHz-en kb. 7, turbóval legalább 16).
+2. Ha az 1 MHz-nél nagyobb sebesség, megvárja, amíg az tényleg megjön, legfeljebb 250 képkockáig (~5 mp): a 16. raszter sortól egy kb. 10 300 ciklusos, I/O-t nem érintő ciklusnak a 136. sor előtt véget kell érnie (1 MHz-en legalább 165 sor, 2 MHz-en kb. 90). Turbóval a CPU minden I/O-elérésnél az 1 MHz-es buszra vár, ezért a ciklus nem olvashatja a `$D012`-t *(2.6.1: a 2.6.0 a `$D012`-olvasásokat számolta, és sosem látta a turbót)*.
 
 **Eredmény A-ban és a flagekben:**
 - **A = 1, Z = 0** → megy a turbó → `BNE`
@@ -2524,12 +2524,12 @@ A9 xx   LDA #speed_byte
 
 Az A, X és Y regiszter változik; mérés közben az IRQ tiltva, az I flag visszaáll. **Nincs argumentuma.**
 
-**Generált kód (73 byte):**
+**Generált kód (83 byte):**
 ```
-08 78 AD 31 D0 48 A9 01 8D 31 D0 AD 31 D0 C9 01 D0 2D
-A9 00 8D 31 D0 AD 31 D0 D0 23 68 8D 31 D0 48 29 0F F0 20
-A0 FA A9 64 CD 12 D0 D0 FB A2 00 A9 65 E8 CD 12 D0 D0 FA
-E0 10 B0 09 88 D0 E8 68 28 A9 00 F0 04 68 28 A9 01
+08 78 AD 31 D0 48 A9 01 8D 31 D0 AD 31 D0 C9 01 D0 37 A9 00 8D
+31 D0 AD 31 D0 D0 2D 68 8D 31 D0 48 29 0F F0 2A A0 FA AD 12 D0
+C9 10 D0 F9 AD 11 D0 30 F4 A9 08 A2 00 CA D0 FD 38 E9 01 D0 F6
+AD 12 D0 C9 88 90 09 88 D0 DE 68 28 A9 00 F0 04 68 28 A9 01
 ```
 
 **Szintaxis:**
@@ -2545,7 +2545,7 @@ BEQ no_turbo      ; nem Ultimate, ki van kapcsolva a Turbo Control, vagy 5 mp al
 ; ... a turbós kód ...
 ```
 
-> **Megjegyzés:** a `TURBO_SET` után tedd: ha a `$D031`-ben 1 MHz van, csak a regisztereket ellenőrzi. A várakozás a 100. raszter sort olvassa, ezért ne hívd olyan raszter IRQ-ból, amely ezen a soron áll.
+> **Megjegyzés:** a `TURBO_SET` után tedd: ha a `$D031`-ben 1 MHz van, csak a regisztereket ellenőrzi. Mérés közben (legfeljebb 5 mp) tiltja az IRQ-t, ezért a raszter IRQ-k indítása előtt hívd.
 
 ---
 
