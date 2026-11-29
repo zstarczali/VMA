@@ -27,9 +27,13 @@
 </p>
 <!-- badges:end -->
 
-Version 2.6.0.
+Version 2.6.1.
 
-2.6.0: the `.turbo_check` directive (73 bytes): are the Ultimate 64 / C64 Ultimate turbo registers on, and does
+2.6.1: `.turbo_check` (now 83 bytes) measures the speed with a loop that touches no I/O: with the turbo the CPU
+waits for the 1 MHz bus on every I/O access, so 2.6.0, which counted `$D012` reads, never saw the turbo and
+answered "no" after 5 s.
+
+2.6.0: the `.turbo_check` directive: are the Ultimate 64 / C64 Ultimate turbo registers on, and does
 the speed set in `$D031` (`.turbo_set`) really run yet — the firmware keeps the CPU at 1 MHz for about a second
 after it starts a program; it waits ~5 s at most. A = 1 / Z = 0: yes, A = 0 / Z = 1: no. The `.turbo_set` speed
 table of the manual is fixed (index 7 = 12 MHz, 15 = 64 MHz).
