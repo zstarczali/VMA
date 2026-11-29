@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Nyelvi kézikönyv · 2.5.0-s verzió**
+**Nyelvi kézikönyv · 2.6.0-s verzió**
 
 A VMA a [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) 6502 / 6510 assemblere — az Expert mód
 nyelve, és az a szöveg, amiként a blokkprogramok leíródnak. Ez a kézikönyv a nyelvet írja le; a szerkesztő, a
@@ -2513,7 +2513,7 @@ A9 xx   LDA #speed_byte
 
 ### TURBO_CHECK
 
-Ellenőrzi az **Ultimate 64 / C64 Ultimate turbót**: be vannak-e kapcsolva a turbóregiszterek, és tényleg fut-e már a `$D031`-ben (`TURBO_SET`) beállított sebesség. A turbóregiszterek csak akkor válaszolnak, ha a menüben az **U64 Specific Settings → Turbo Control** értéke *C64U / U64 Turbo Registers*; ha pedig a firmware indítja a programot (`run_prg`, a menü, a VA Ultimate futtatási módjai), még kb. egy másodpercig 1 MHz-en tartja a CPU-t, bármi van a `$D031`-ben.
+*(2.6)* Ellenőrzi az **Ultimate 64 / C64 Ultimate turbót**: be vannak-e kapcsolva a turbóregiszterek, és tényleg fut-e már a `$D031`-ben (`TURBO_SET`) beállított sebesség. A turbóregiszterek csak akkor válaszolnak, ha a menüben az **U64 Specific Settings → Turbo Control** értéke *C64U / U64 Turbo Registers*; ha pedig a firmware indítja a programot (`run_prg`, a menü, a VA Ultimate futtatási módjai), még kb. egy másodpercig 1 MHz-en tartja a CPU-t, bármi van a `$D031`-ben.
 
 1. A `$D031`-be `$01`-et, majd `$00`-t ír, és visszaolvassa (turbóregiszterek nélkül `$FF`-et ad), utána visszaírja a régi értéket.
 2. Ha az 1 MHz-nél nagyobb sebesség, megvárja, amíg az tényleg megjön, legfeljebb 250 képkockáig (~5 mp): hány kört fut egy rövid ciklus a 100. raszter sorban (1 MHz-en kb. 7, turbóval legalább 16).

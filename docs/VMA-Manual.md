@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Language manual · version 2.5.0**
+**Language manual · version 2.6.0**
 
 VMA is the 6502 / 6510 assembler of [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) — the
 language of its Expert mode and of the text its block programs are written as. This manual describes the language;
@@ -2514,7 +2514,7 @@ A9 xx   LDA #speed_byte
 
 ### TURBO_CHECK
 
-Checks the **Ultimate 64 / C64 Ultimate turbo**: are the turbo registers on, and does the speed set in `$D031` (`TURBO_SET`) really run yet? The turbo registers answer only when the menu's **U64 Specific Settings → Turbo Control** is *C64U / U64 Turbo Registers*; and when the firmware starts a program (`run_prg`, the menu, the Ultimate run modes of VA) it keeps the CPU at 1 MHz for about a second, whatever `$D031` holds.
+*(2.6)* Checks the **Ultimate 64 / C64 Ultimate turbo**: are the turbo registers on, and does the speed set in `$D031` (`TURBO_SET`) really run yet? The turbo registers answer only when the menu's **U64 Specific Settings → Turbo Control** is *C64U / U64 Turbo Registers*; and when the firmware starts a program (`run_prg`, the menu, the Ultimate run modes of VA) it keeps the CPU at 1 MHz for about a second, whatever `$D031` holds.
 
 1. `$D031` is written and read back with `$01` and `$00` (on a C64 without them it reads `$FF`), then its old value goes back.
 2. If that value is a speed other than 1 MHz, it waits until the speed is there, at most 250 frames (~5 s): how many rounds of a short loop fit into raster line 100 (about 7 at 1 MHz, 16 or more with the turbo).
