@@ -711,6 +711,19 @@ fn index_suffix(mode: Mode) -> &'static str {
     }
 }
 
+/// `.turbo_check`: are the U64 turbo registers on ($D031 reads back), and does the speed set in
+/// $D031 run yet (the firmware holds the CPU at 1 MHz for about a second after it starts a
+/// program)? With the IRQs held off: $D031 written and read back with 1 and 0, the old value back;
+/// a speed other than 1 MHz is waited for, at most 250 frames: how many rounds of a short loop fit
+/// into raster line 100 (about 7 at 1 MHz, 16 or more with the turbo). A = 1 / Z = 0: yes,
+/// A = 0 / Z = 1: no. A, X, Y change; the I flag is restored.
+const TURBO_CHECK: [u8; 73] = [
+    0x08, 0x78, 0xAD, 0x31, 0xD0, 0x48, 0xA9, 0x01, 0x8D, 0x31, 0xD0, 0xAD, 0x31, 0xD0, 0xC9, 0x01, 0xD0, 0x2D, 0xA9, 0x00, 0x8D,
+    0x31, 0xD0, 0xAD, 0x31, 0xD0, 0xD0, 0x23, 0x68, 0x8D, 0x31, 0xD0, 0x48, 0x29, 0x0F, 0xF0, 0x20, 0xA0, 0xFA, 0xA9, 0x64, 0xCD,
+    0x12, 0xD0, 0xD0, 0xFB, 0xA2, 0x00, 0xA9, 0x65, 0xE8, 0xCD, 0x12, 0xD0, 0xD0, 0xFA, 0xE0, 0x10, 0xB0, 0x09, 0x88, 0xD0, 0xE8,
+    0x68, 0x28, 0xA9, 0x00, 0xF0, 0x04, 0x68, 0x28, 0xA9, 0x01,
+];
+
 /// The macro directives of the JS compiler that are not ported yet (by their JS regex start).
 const UNPORTED: &[(&str, &str)] = &[
 ];
@@ -932,6 +945,9 @@ fn simple_macro(line: &str) -> Option<Kind> {
     }
     if regex!(r"(?i)^\.supercpu_detect\s*$").is_match(line) {
         return Some(Kind::Fixed { bytes: vec![0xAD, 0xB8, 0xD0, 0xC9, 0xFF] });
+    }
+    if regex!(r"(?i)^\.turbo_check\s*$").is_match(line) {
+        return Some(Kind::Fixed { bytes: TURBO_CHECK.to_vec() });
     }
     if let Some(c) = regex!(r"(?i)^\.turbo_enable\s+(on|off)\s*$").captures(line) {
         let lo = if c[1].eq_ignore_ascii_case("on") { 0x7A } else { 0x7B };

@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Language manual · version 2.5.0**
+**Language manual · version 2.6.0**
 
 VMA is the 6502 / 6510 assembler of [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) — the
 language of its Expert mode and of the text its block programs are written as. This manual describes the language;
@@ -2491,7 +2491,7 @@ Sets the **Ultimate-64 (U64) CPU speed** via register `$D031`. No effect on a re
 
 | Argument | Description | Range |
 |-------|-------------|-------|
-| Speed | CPU speed index | 0 = 1 MHz … 7 ≈ 10 MHz … 15 ≈ 48 MHz |
+| Speed | CPU speed index | 0-15 = 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 40, 48, 64 MHz |
 | Badline | Badline emulation | Enabled (C64 compatible) / Disabled (turbo) |
 
 The speed byte is calculated as: `(speedIndex & 0x0F) | (badline_disabled ? 0x80 : 0x00)`.
@@ -2504,11 +2504,49 @@ A9 xx   LDA #speed_byte
 
 **Syntax:**
 ```
-.turbo_set 7,0    ; speed=7 (~10 MHz), badline enabled
-.turbo_set 15,1   ; speed=15 (~48 MHz), badline disabled
+.turbo_set 7,0    ; speed=7 (12 MHz), badline enabled
+.turbo_set 15,1   ; speed=15 (64 MHz), badline disabled
 ```
 
 > **Note:** This macro affects U64 hardware only. On a real C64 or other emulators this writes to `$D031` which may affect the CIA or be ignored.
+
+---
+
+### TURBO_CHECK
+
+*(2.6)* Checks the **Ultimate 64 / C64 Ultimate turbo**: are the turbo registers on, and does the speed set in `$D031` (`TURBO_SET`) really run yet? The turbo registers answer only when the menu's **U64 Specific Settings → Turbo Control** is *C64U / U64 Turbo Registers*; and when the firmware starts a program (`run_prg`, the menu, the Ultimate run modes of VA) it keeps the CPU at 1 MHz for about a second, whatever `$D031` holds.
+
+1. `$D031` is written and read back with `$01` and `$00` (on a C64 without them it reads `$FF`), then its old value goes back.
+2. If that value is a speed other than 1 MHz, it waits until the speed is there, at most 250 frames (~5 s): how many rounds of a short loop fit into raster line 100 (about 7 at 1 MHz, 16 or more with the turbo).
+
+**Result in A and the flags:**
+- **A = 1, Z = 0** → the turbo runs → use `BNE`
+- **A = 0, Z = 1** → no turbo registers, or the speed did not come → use `BEQ`
+
+A, X and Y change; the IRQs are held off while it measures, the I flag is restored. **No arguments.**
+
+**Generated code (73 bytes):**
+```
+08 78 AD 31 D0 48 A9 01 8D 31 D0 AD 31 D0 C9 01 D0 2D
+A9 00 8D 31 D0 AD 31 D0 D0 23 68 8D 31 D0 48 29 0F F0 20
+A0 FA A9 64 CD 12 D0 D0 FB A2 00 A9 65 E8 CD 12 D0 D0 FA
+E0 10 B0 09 88 D0 E8 68 28 A9 00 F0 04 68 28 A9 01
+```
+
+**Syntax:**
+```
+.turbo_check
+```
+
+**Typical usage:**
+```assembly
+.turbo_set 13, 1  ; 40 MHz, badline timing off
+.turbo_check
+BEQ no_turbo      ; not an Ultimate, Turbo Control off, or no speed in 5 s
+; ... the turbo code ...
+```
+
+> **Note:** put it after `TURBO_SET`: with 1 MHz in `$D031` it only checks the registers. The wait reads raster line 100, so do not call it from a raster IRQ that sits on that line.
 
 ---
 
