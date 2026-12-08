@@ -27,7 +27,10 @@
 </p>
 <!-- badges:end -->
 
-Version 2.6.1.
+Version 2.6.2.
+
+2.6.2: an empty text (`.text 0, 0, ""`, `.string`, `.rawtext`, `.petscii`, `.print`) produces no bytes;
+before, it silently fell back to the sample text "HELLO C64" / "HELLO" (`.petscii …, "", null` gives the `$00` alone).
 
 2.6.1: `.turbo_check` (now 83 bytes) measures the speed with a loop that touches no I/O: with the turbo the CPU
 waits for the 1 MHz bus on every I/O access, so 2.6.0, which counted `$D012` reads, never saw the turbo and

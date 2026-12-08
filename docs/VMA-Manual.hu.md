@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Nyelvi kézikönyv · 2.6.1-es verzió**
+**Nyelvi kézikönyv · 2.6.2-es verzió**
 
 A VMA a [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) 6502 / 6510 assemblere — az Expert mód
 nyelve, és az a szöveg, amiként a blokkprogramok leíródnak. Ez a kézikönyv a nyelvet írja le; a szerkesztő, a
@@ -546,6 +546,7 @@ A C64-nek két, futásidőben választható karakterkészlete van:
 
 - **Nagybetűs karakterkészlet (alap):** azt írd, amit nagybetűvel akarsz látni. A `"HELLO"` `HELLO`-ként jelenik meg. A kisbetűs bemenet nagybetűs screen code-okra képződik.
 - **Kisbetűs karakterkészlet (`lower`):** pontosan azt a kis/nagybetűzést írd, amit látni akarsz. `"hello"` → kisbetűs megjelenítés, `"HELLO"` → nagybetűs. Futásidejű karakterkészlet-váltást igényel a képernyőre írás előtt (használd a **CHARSET lower** makrót).
+- **Üres szöveg:** a `""` nem ad bájtot, a `.string`, `.rawtext`, `.petscii` és `.print` esetén sem *(2.6.2: korábban az üres szöveg helyére „HELLO C64” / „HELLO” került)*.
 
 **Generált kód (nagybetűs mód, `"HELLO"`):**
 ```

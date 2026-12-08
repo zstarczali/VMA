@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Language manual · version 2.6.1**
+**Language manual · version 2.6.2**
 
 VMA is the 6502 / 6510 assembler of [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) — the
 language of its Expert mode and of the text its block programs are written as. This manual describes the language;
@@ -547,6 +547,7 @@ The C64 has two character sets selectable at runtime:
 
 - **Uppercase charset (default):** Type what you want to see in uppercase. `"HELLO"` displays as `HELLO`. Lowercase input is mapped to uppercase screen codes.
 - **Lowercase charset (`lower`):** Type the exact case you want to see. `"hello"` → lowercase display, `"HELLO"` → uppercase display. Requires a runtime charset switch before the screen is written (use the **CHARSET lower** macro).
+- **Empty text:** `""` produces no bytes, in `.string`, `.rawtext`, `.petscii` and `.print` too *(2.6.2: before, an empty text was replaced by "HELLO C64" / "HELLO")*.
 
 **Generated code (uppercase mode, `"HELLO"`):**
 ```
