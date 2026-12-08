@@ -3059,9 +3059,8 @@ fn js_chars(text: &str) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// `encodeTextMacro` (screen codes); an empty text is "HELLO C64"
+/// `encodeTextMacro` (screen codes); an empty text gives no bytes
 fn encode_text(text: &str, lower: bool) -> Vec<f64> {
-    let text = if text.is_empty() { "HELLO C64" } else { text };
     js_chars(text)
         .map(|c| match c {
             10 => 13,
@@ -3073,9 +3072,8 @@ fn encode_text(text: &str, lower: bool) -> Vec<f64> {
         .collect()
 }
 
-/// `encodePetsciiMacro`; an empty text is "HELLO"
+/// `encodePetsciiMacro`; an empty text gives no bytes
 fn encode_petscii(text: &str, lower: bool) -> Vec<f64> {
-    let text = if text.is_empty() { "HELLO" } else { text };
     js_chars(text)
         .map(|c| match c {
             10 => 13,

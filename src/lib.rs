@@ -336,6 +336,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_text_macros_give_no_bytes() {
+        // an empty text used to fall back to "HELLO C64" / "HELLO" (VA bug #8)
+        let opts = BuildOptions { basic_stub: false, ..Default::default() };
+        for line in [".text 0, 0, \"\"", ".string $2000, \"\"", ".rawtext $2000, \"\"", ".petscii $2000, \"\""] {
+            let r = build_result(&format!("* = $1000\n    {line}\n    rts\n"), &opts, &NoFiles, "a.asm", None).unwrap();
+            assert_eq!(r.built.segments, vec![(0x1000, vec![0x60])], "{line}");
+        }
+        let r = build_result("* = $1000\n    .petscii $2000, \"\", null\n    rts\n", &opts, &NoFiles, "a.asm", None).unwrap();
+        assert_eq!(r.built.segments, vec![(0x1000, vec![0x60]), (0x2000, vec![0x00])]);
+    }
+
+    #[test]
     fn segments_entry_and_memory_view() {
         let src = "* = $1000\n    lda #$01\n    .rawbytes $2000, $AA, $BB\n    .text 1, 2, \"HI\"\n* = $1100\n    rts\n";
         let r = build_result(src, &BuildOptions { basic_stub: false, ..Default::default() }, &NoFiles, "a.asm", None).unwrap();
