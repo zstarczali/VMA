@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Language manual · version 2.6.2**
+**Language manual · version 2.7.0**
 
 VMA is the 6502 / 6510 assembler of [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) — the
 language of its Expert mode and of the text its block programs are written as. This manual describes the language;
@@ -2602,6 +2602,69 @@ done:
 
 **Errors:** `u64PaletteNeedsFile` (no file), `u64PaletteBadFile` (not 16 colours), `u64PaletteColorSyntax`,
 `u64PaletteColorRange`.
+
+---
+
+### UPIC_LOAD / UPIC_PALETTE / UPIC_INIT / UPIC_SHOW
+
+Show a **UPIC picture**: 320×200, any of the 16 colours on every pixel, with its own 24-bit palette. Needs a **C64
+Ultimate** or an **Ultimate 64 Elite-II** at **64 MHz** (menu: Turbo Control = turbo registers), PAL or NTSC. VICE
+cannot run it. New in 2.7.
+
+| Macro | Syntax | Size | What it does |
+|-------|--------|------|--------------|
+| UPIC_LOAD | `.upic_load "picture.upic"` | 0 bytes + 40960 at `$2000` | Puts the picture into memory |
+| UPIC_PALETTE | `.upic_palette` | 72 bytes | Sends the picture's colours to the Ultimate (Command Interface) |
+| UPIC_INIT | `.upic_init [shift]` | 507 bytes | Sets 64 MHz, builds the display code. **C = 1:** no 64 MHz |
+| UPIC_SHOW | `.upic_show` | 3 bytes | Waits for the picture's first raster line and draws one frame |
+
+```
+        .upic_palette           ; before .upic_init, at 1 MHz
+        .upic_init
+        bcs no_turbo            ; not an Ultimate, or Turbo Control is off
+main:   .upic_show
+        ; your code: about 105 raster lines a frame on PAL, 55 on NTSC
+        jmp main
+no_turbo:
+        rts
+
+        .upic_load "picture.upic"
+```
+
+**How it works:** the VIC's display is off (`$D011 = $0B`), so there are no badlines and the whole screen is border.
+The CPU writes `$D020` once a pixel as the beam passes: 63 cycles for 8 pixels.
+
+**The file** of `.upic_load` is found like an `.incbin` file: a `.upic` of Upic 1.3 (49408 bytes, 384×256; the 320×200
+window at 32, 26 is used), the same without its header (49152 bytes, no colours), or the 40960 bytes of data that the
+Hi-Res editor of C64 Visual Assembler writes. A file without its own colours shows in the palette of the menu, and
+`.upic_palette` does nothing.
+
+**The shift** moves the picture sideways, in CPU cycles: 8 = one pixel to the right, -8 = one to the left; -300 to 300,
+an expression. Default 0.
+
+**Memory:**
+
+| Address | Used for |
+|---------|----------|
+| `$1000`–`$1AFF` | Line routine, table and display routine, written by `.upic_init` at run time |
+| `$2000`–`$BFFF` | The picture: one page per byte column, rows 0–199, two pixels a byte (low nibble = left) |
+| `$02`, `$B0`–`$D7`, `$FB`–`$FE` | Zero page |
+
+Your program must not be in `$1000`–`$1AFF` (the compiler checks it). `$0801`–`$0FFF`, `$1B00`–`$1FFF`,
+`$C000`–`$CFFF` and `$E000`–`$FFF9` are free.
+
+**After `.upic_init`:** interrupts off (they must stay off), sprites off, `$01 = $35` (BASIC and KERNAL ROM off; no KERNAL
+calls), `$D031 = $8F`. With C = 1 the ROMs and the screen are untouched and `$D031` is 0 again. The test of the speed
+waits up to about 12 s, because the firmware holds the CPU at 1 MHz for a while after a reset.
+
+**`.upic_show`** destroys A, X and Y and takes the frame up to raster line 251. Be back at it before raster line 46, or
+the picture misses a frame and flickers.
+
+**Labels:** `UPIC_PIC` (`$2000`) and `UPIC_BORDER`, the byte with the border colour. To change the picture, copy another
+one to `UPIC_PIC` (`.reu_fetch`, `$A000` bytes) and its border colour from `UPIC_PIC+$1CD` to `UPIC_BORDER` and `$D020`.
+
+**Errors:** `upicNeedsFile`, `upicBadFile` (not a UPIC picture), `upicShiftRange`, `upicMemory` (the program is in
+`$1000`–`$1AFF`), `upicShowNeedsInit`.
 
 ---
 

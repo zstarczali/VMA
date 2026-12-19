@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Nyelvi kézikönyv · 2.6.2-es verzió**
+**Nyelvi kézikönyv · 2.7.0-s verzió**
 
 A VMA a [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) 6502 / 6510 assemblere — az Expert mód
 nyelve, és az a szöveg, amiként a blokkprogramok leíródnak. Ez a kézikönyv a nyelvet írja le; a szerkesztő, a
@@ -2600,6 +2600,69 @@ done:
 
 **Hibák:** `u64PaletteNeedsFile` (nincs fájl), `u64PaletteBadFile` (nem 16 szín), `u64PaletteColorSyntax`,
 `u64PaletteColorRange`.
+
+---
+
+### UPIC_LOAD / UPIC_PALETTE / UPIC_INIT / UPIC_SHOW
+
+**UPIC-kép** megjelenítése: 320×200, minden pixelen a 16 szín bármelyike, saját 24 bites palettával. **C64 Ultimate**
+vagy **Ultimate 64 Elite-II** kell hozzá **64 MHz-en** (menü: Turbo Control = turbóregiszterek), PAL vagy NTSC. VICE-ban
+nem fut. Új a 2.7-ben.
+
+| Makró | Szintaxis | Méret | Mit csinál |
+|-------|--------|------|--------------|
+| UPIC_LOAD | `.upic_load "kep.upic"` | 0 byte + 40960 a `$2000`-n | A képet a memóriába teszi |
+| UPIC_PALETTE | `.upic_palette` | 72 byte | A kép színeit elküldi az Ultimate-nek (Command Interface) |
+| UPIC_INIT | `.upic_init [eltolás]` | 507 byte | 64 MHz-re vált, felépíti a megjelenítőt. **C = 1:** nincs 64 MHz |
+| UPIC_SHOW | `.upic_show` | 3 byte | Megvárja a kép első raszter sorát, és kirajzol egy képkockát |
+
+```
+        .upic_palette           ; az .upic_init előtt, 1 MHz-en
+        .upic_init
+        bcs no_turbo            ; nem Ultimate, vagy a Turbo Control ki van kapcsolva
+main:   .upic_show
+        ; a saját kódod: képkockánként kb. 105 raszter sor PAL-on, 55 NTSC-n
+        jmp main
+no_turbo:
+        rts
+
+        .upic_load "kep.upic"
+```
+
+**Működése:** a VIC kijelzése ki van kapcsolva (`$D011 = $0B`), ezért nincs badline, és az egész képernyő keret. A CPU
+pixelenként egyszer írja a `$D020`-at, ahogy a sugár elhalad: 8 pixelre 63 ciklus jut.
+
+**A fájlt** az `.upic_load` úgy keresi, mint egy `.incbin` fájlt. Lehet Upic 1.3-as `.upic` (49408 byte, 384×256; ebből a
+32, 26 ponton kezdődő 320×200 látszik), ugyanez fejléc nélkül (49152 byte, színek nélkül), vagy a C64 Visual Assembler
+Hi-Res szerkesztőjének 40960 bájtos adatfájlja. Saját színek nélküli fájl a menü palettájával látszik, és az
+`.upic_palette` ilyenkor nem csinál semmit.
+
+**Az eltolás** vízszintesen mozgatja a képet, CPU-ciklusban: 8 = egy pixel jobbra, -8 = egy balra; -300 és 300 közötti
+kifejezés. Alapértéke 0.
+
+**Memória:**
+
+| Cím | Mire kell |
+|---------|----------|
+| `$1000`–`$1AFF` | Sorrutin, tábla és megjelenítő; futás közben az `.upic_init` írja ide |
+| `$2000`–`$BFFF` | A kép: bájtoszloponként egy lap, 0–199. sor, bájtonként két pixel (alsó fél = bal) |
+| `$02`, `$B0`–`$D7`, `$FB`–`$FE` | Zero page |
+
+A programod nem lehet a `$1000`–`$1AFF` területen (a fordító ellenőrzi). Szabad: `$0801`–`$0FFF`, `$1B00`–`$1FFF`,
+`$C000`–`$CFFF` és `$E000`–`$FFF9`.
+
+**Az `.upic_init` után:** a megszakítások és a sprite-ok ki vannak kapcsolva (a megszakítás maradjon is úgy), `$01 = $35`
+(nincs BASIC és KERNAL ROM, KERNAL-hívás sem), `$D031 = $8F`. C = 1 esetén a ROM-ok és a képernyő érintetlenek, a `$D031`
+újra 0. A sebességmérés legfeljebb kb. 12 másodpercig vár, mert a firmware reset után egy ideig 1 MHz-en tartja a CPU-t.
+
+**Az `.upic_show`** elrontja az A, X és Y regisztert, és a 251. raszter sorig tart. A 46. raszter sor előtt érj vissza hozzá,
+különben kimarad egy képkocka, és a kép villog.
+
+**Címkék:** `UPIC_PIC` (`$2000`) és `UPIC_BORDER`, a keretszín bájtja. Képváltáshoz másolj egy másik képet az `UPIC_PIC`-re
+(`.reu_fetch`, `$A000` byte), a keretszínét pedig az `UPIC_PIC+$1CD`-ről az `UPIC_BORDER`-be és a `$D020`-ra.
+
+**Hibák:** `upicNeedsFile`, `upicBadFile` (nem UPIC-kép), `upicShiftRange`, `upicMemory` (a program a `$1000`–`$1AFF`
+területen van), `upicShowNeedsInit`.
 
 ---
 
