@@ -766,6 +766,9 @@ impl Assembler {
             Kind::IncBin { koala, .. } => if *koala { 86 } else { 0 },
             Kind::U64PalColor { .. } => crate::u64pal::COLOR_SIZE,
             Kind::U64PalReset => crate::u64pal::RESET_SIZE,
+            Kind::UpicInit { .. } => crate::upic::INIT_SIZE,
+            Kind::UpicPalette => crate::upic::PALETTE_SIZE,
+            Kind::UpicShow => crate::upic::SHOW_SIZE,
             Kind::SidPlayer { .. } => SID_PLAYER_SIZE,
             Kind::LevelRow { .. } => 132,
             Kind::SpritePos { .. } => 18,
@@ -1012,7 +1015,7 @@ impl Assembler {
                         }
                     }
                 }
-                Kind::LevelRow { raw, .. } | Kind::U64PalColor { raw } | Kind::PrintChar { raw } | Kind::SetColor { raw, .. } | Kind::Text { raw, .. } | Kind::Print { raw, .. } | Kind::CharDef { raw, .. } => {
+                Kind::LevelRow { raw, .. } | Kind::U64PalColor { raw } | Kind::UpicInit { raw } | Kind::PrintChar { raw } | Kind::SetColor { raw, .. } | Kind::Text { raw, .. } | Kind::Print { raw, .. } | Kind::CharDef { raw, .. } => {
                     if !raw.is_empty() {
                         *raw = rewrite(raw);
                     }
@@ -1274,6 +1277,10 @@ impl Assembler {
                         self.labels.set("SID_PLAY", ((*play as i64 + shift) & 0xFFFF) as f64);
                     }
                 }
+            }
+            Kind::UpicInit { .. } => {
+                self.labels.set("UPIC_PIC", crate::upic::PIC as f64);
+                self.labels.set("UPIC_BORDER", crate::upic::BORDER as f64);
             }
             Kind::IncBin { level: true, addr, bytes, .. } => {
                 if let Ok(Some(info)) = crate::level::level_build(bytes, parse_address_value(addr).unwrap_or(0x2000 as f64) as i64) {
@@ -2220,6 +2227,23 @@ impl Assembler {
                 Ok(crate::u64pal::color_bytes(address, js_and(i, 0xFF), js_and(c, 0xFFFFFF)))
             }
             Kind::U64PalReset => Ok(crate::u64pal::reset_bytes(address)),
+            Kind::IncBin { upic: true, bytes, .. } => match crate::upic::picture(bytes) {
+                Some(_) => Ok(Vec::new()),
+                None => Err(Msg::keyed("upicBadFile", "UPIC_LOAD: the file is not a UPIC picture")),
+            },
+            Kind::UpicInit { raw } => {
+                let expr = crate::upic::shift_expr(raw);
+                let shift = self.eval_asm_expr(&substitute_star_pc(expr, address), Some(&self.labels)).filter(|v| !v.is_nan()).ok_or_else(|| Msg::keyed("assertUnresolved", format!("{expr}: cannot be evaluated")).p("expr", expr))?;
+                if shift.abs() > crate::upic::SHIFT_MAX {
+                    return Err(Msg::keyed("upicShiftRange", "UPIC_INIT: the shift must be -300 to 300 cycles"));
+                }
+                Ok(crate::upic::init_bytes(address, shift as i64))
+            }
+            Kind::UpicPalette => Ok(crate::upic::palette_bytes(address)),
+            Kind::UpicShow => match self.labels.get("UPIC_BORDER") {
+                Some(_) => Ok(crate::upic::show_bytes()),
+                None => Err(Msg::keyed("upicShowNeedsInit", "UPIC_SHOW: needs a .upic_init")),
+            },
             Kind::IncBin { level: true, addr, bytes, .. } => match crate::level::level_build(bytes, parse_address_value(addr).unwrap_or(0x2000 as f64) as i64) {
                 Err(e) => Err(e.into()),
                 Ok(_) => Ok(Vec::new()),
@@ -2473,9 +2497,11 @@ impl Assembler {
                     None => continue,
                 },
                 Kind::Sid { file, .. } if file.trim().is_empty() => Msg::keyed("sidMacroNeedsFile", "SID: no file given"),
-                Kind::IncBin { file, koala, level, u64pal, .. } if file.trim().is_empty() => {
+                Kind::IncBin { file, koala, level, u64pal, upic, .. } if file.trim().is_empty() => {
                     let (what, key) = if *u64pal {
                         ("U64_PALETTE", "u64PaletteNeedsFile")
+                    } else if *upic {
+                        ("UPIC_LOAD", "upicNeedsFile")
                     } else if *koala {
                         ("KOALA", "koalaMacroNeedsFile")
                     } else if *level {
@@ -2592,6 +2618,16 @@ impl Assembler {
             match written.last_mut() {
                 Some(w) if start <= w.1 + 1 => w.1 = w.1.max(end),
                 _ => written.push((start, end)),
+            }
+        }
+        // .upic_init writes there at run time
+        if let Some(b) = lines.iter().find(|l| !l.skipped && matches!(l.block.kind, Kind::UpicInit { .. })).map(|l| &l.block) {
+            let (from, to) = crate::upic::RUNTIME;
+            if let Some(w) = written.iter().find(|w| w.0 <= to && w.1 >= from) {
+                let msg = Msg::keyed("upicMemory", format!("UPIC_INIT: $1000-$1AFF must be free, the program writes {}-{}", format_address(w.0), format_address(w.1)))
+                    .p("start", format_address(w.0))
+                    .p("end", format_address(w.1));
+                return Err(CompileError::new(b.line, msg));
             }
         }
         Ok(Image { load: min, bytes: buf, written })
@@ -2943,7 +2979,7 @@ fn raw_operand(kind: &Kind) -> &str {
     match kind {
         Kind::Instr { raw, .. } | Kind::LongBranch { raw, .. } | Kind::Byte { raw, .. } | Kind::Word { raw, .. } | Kind::Fill { raw, .. } | Kind::Align { raw, .. } | Kind::Const { raw, .. } => raw,
         Kind::Assert { expr, .. } => expr,
-        Kind::RtCmp { raw, .. } | Kind::LevelRow { raw, .. } | Kind::U64PalColor { raw } | Kind::PrintChar { raw } | Kind::SetColor { raw, .. } | Kind::Text { raw, .. } | Kind::Mem { raw, .. } | Kind::Print { raw, .. } | Kind::CharDef { raw, .. } => raw,
+        Kind::RtCmp { raw, .. } | Kind::LevelRow { raw, .. } | Kind::U64PalColor { raw } | Kind::UpicInit { raw } | Kind::PrintChar { raw } | Kind::SetColor { raw, .. } | Kind::Text { raw, .. } | Kind::Mem { raw, .. } | Kind::Print { raw, .. } | Kind::CharDef { raw, .. } => raw,
         _ => "",
     }
 }
@@ -2984,6 +3020,7 @@ fn sid_player_bytes(address: i64, init: i64, play: i64, song: i64, raster: i64) 
 fn incbin_payload(kind: &Kind) -> Vec<u8> {
     match kind {
         Kind::IncBin { u64pal: true, .. } => Vec::new(),
+        Kind::IncBin { upic: true, bytes, .. } => crate::upic::picture(bytes).unwrap_or_default(),
         Kind::IncBin { level: true, addr, bytes, .. } => crate::level::level_build(bytes, parse_address_value(addr).unwrap_or(0x2000 as f64) as i64)
             .ok()
             .flatten()

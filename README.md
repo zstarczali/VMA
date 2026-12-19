@@ -27,7 +27,11 @@
 </p>
 <!-- badges:end -->
 
-Version 2.6.2.
+Version 2.7.0.
+
+2.7.0: UPIC pictures for the C64 Ultimate / Ultimate 64 Elite-II (64 MHz): 320×200 with any of the 16 colours on
+every pixel. `.upic_load "picture.upic"` puts the picture at `$2000`, `.upic_palette` sends its own colours to the
+Ultimate, `.upic_init` sets up the cycle-exact display (carry set: no 64 MHz), `.upic_show` draws one frame.
 
 2.6.2: an empty text (`.text 0, 0, ""`, `.string`, `.rawtext`, `.petscii`, `.print`) produces no bytes;
 before, it silently fell back to the sample text "HELLO C64" / "HELLO" (`.petscii …, "", null` gives the `$00` alone).
