@@ -209,10 +209,40 @@ impl FileProvider for Relative<'_> {
 /// files an included file names itself (`.include`, `.incbin`, `.sid`), relative to its folder.
 /// An include that is not found, or that includes itself, gets an `error` (a build error).
 pub fn load_assets(program: &mut [Block], files: &dyn FileProvider) {
-    load_assets_at(program, files, 0, &[]);
+    load_assets_at(program, files, 0, &[], &mut 0);
 }
 
-fn load_assets_at(program: &mut [Block], files: &dyn FileProvider, depth: usize, seen: &[PathBuf]) {
+/// The generated labels of the runtime IF / WHILE / REPEAT are numbered from 1 in every file: those of
+/// the `n`th include get its number, so that two files never share one.
+fn unique_runtime_labels(blocks: &mut [Block], n: usize) {
+    let mark = |label: &mut String| {
+        if !label.is_empty() {
+            label.push_str(&format!("__i{n}"));
+        }
+    };
+    for b in blocks {
+        match &mut b.kind {
+            Kind::RtCmp { target, start, .. } => {
+                mark(target);
+                if let Some(s) = start {
+                    mark(s);
+                }
+            }
+            Kind::RtElse { else_label, end_label } | Kind::RtEndIf { else_label, end_label, .. } => {
+                mark(else_label);
+                mark(end_label);
+            }
+            Kind::RtEndw { start, end } => {
+                mark(start);
+                mark(end);
+            }
+            Kind::RtRepeat { start } => mark(start),
+            _ => {}
+        }
+    }
+}
+
+fn load_assets_at(program: &mut [Block], files: &dyn FileProvider, depth: usize, seen: &[PathBuf], includes: &mut usize) {
     for block in program.iter_mut() {
         let line = block.line;
         if let Kind::Include { file, blocks, path: found, error, .. } = &mut block.kind {
@@ -229,14 +259,16 @@ fn load_assets_at(program: &mut [Block], files: &dyn FileProvider, depth: usize,
                         *error = Some(Msg::keyed("includeRecursive", format!("The include file includes itself or a file that includes it: {name}")).p("file", name));
                         continue;
                     }
-                    if let Ok(b) = include_blocks(&path, &bytes, line) {
+                    if let Ok(mut b) = include_blocks(&path, &bytes, line) {
+                        *includes += 1;
+                        unique_runtime_labels(&mut b, *includes);
                         *blocks = b;
                         *found = normalized.display().to_string();
                         *error = None;
                         let inner = Relative { dir: path.parent().map(PathBuf::from).unwrap_or_default(), inner: files };
                         let mut next = seen.to_vec();
                         next.push(normalized);
-                        load_assets_at(blocks, &inner, depth + 1, &next);
+                        load_assets_at(blocks, &inner, depth + 1, &next, includes);
                     }
                 }
                 Err(_) => {
