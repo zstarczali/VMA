@@ -27,7 +27,10 @@
 </p>
 <!-- badges:end -->
 
-Version 2.7.0.
+Version 2.8.0.
+
+2.8.0: the runtime `.if` / `.while` / `.repeat` of different `.include`d files no longer share their generated
+labels; before, a program with them in more than one file could branch into the wrong one ("branch too far").
 
 2.7.0: UPIC pictures for the C64 Ultimate / Ultimate 64 Elite-II (64 MHz): 320×200 with any of the 16 colours on
 every pixel. `.upic_load "picture.upic"` puts the picture at `$2000`, `.upic_palette` sends its own colours to the

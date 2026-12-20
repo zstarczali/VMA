@@ -365,6 +365,26 @@ mod tests {
         assert_eq!((low.built.entry, low.built.segments.clone()), (0x0400, vec![(0x0400, vec![0x60])]));
     }
 
+    /// Files in memory: name -> source.
+    struct Sources(&'static [(&'static str, &'static str)]);
+
+    impl FileProvider for Sources {
+        fn load(&self, name: &str, _exts: &[&str]) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+            self.0.iter().find(|(n, _)| *n == name).map(|(n, s)| (n.into(), s.as_bytes().to_vec())).ok_or_else(|| name.to_string())
+        }
+    }
+
+    #[test]
+    fn runtime_conditions_of_included_files_stay_apart() {
+        const BODY: &str = ".if A < #3\n nop\n.else\n inx\n.endif\n.while X < #5\n inx\n.endw\n.repeat\n dex\n.until X == #0\n";
+        let files = Sources(&[("a.asm", BODY), ("b.asm", BODY)]);
+        // far enough apart that a branch into the other file does not reach
+        let one = format!("* = $1000\n{BODY}.fill 300, 0\n");
+        let flat = build_raw(&format!("{one}{BODY}.fill 300, 0\n{BODY}"), &NoFiles).unwrap();
+        let split = build_raw(&format!("{one}.include \"a.asm\"\n.fill 300, 0\n.include \"b.asm\"\n"), &files).unwrap();
+        assert_eq!(split.segments, flat.segments);
+    }
+
     #[test]
     fn local_labels_as_absolute_operands() {
         // .lp in the scope of First / Second; Second.lp from outside; with an offset and an index
