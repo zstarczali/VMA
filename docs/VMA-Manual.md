@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Language manual · version 2.8.0**
+**Language manual · version 2.8.1**
 
 VMA is the 6502 / 6510 assembler of [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) — the
 language of its Expert mode and of the text its block programs are written as. This manual describes the language;
@@ -3021,6 +3021,13 @@ VMA reproduces the C64 Visual Assembler compiler byte for byte, its rough edges 
   `10` is hex (`$0010`).
 - The DELAY helper routine goes after the last line of the layout and every data section — even for a skipped
   (`.if 0`) DELAY.
+
+Fixed in 2.8.1: a character outside ASCII in a number of a `.byte` / `.word` list (`$1é`) could crash the compiler.
+2.8.1 is also faster — most of all with many macro calls, `.const` expressions and a long `.fill` with an
+expression — and writes the same bytes.
+
+Fixed in 2.8: the runtime `.if` / `.while` / `.repeat` of different included files shared their generated labels, so a
+branch could go into the wrong file ("branch too far").
 
 Fixed in 2.1 (they gave wrong code or failed before): a `.const` / `.var` operand in the zero page, `JMP (label)`,
 `lda $1234+1`, a macro call inside a macro, an unresolved TURBO_SET / SPRITE_ANIM value (now an error), labels in

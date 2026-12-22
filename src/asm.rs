@@ -1,14 +1,14 @@
 //! Layout and code generation: `getProgramLayout`, `addLayoutLabels`, `compileLineBytes`
 //! and the operand resolvers of www/app.js, for the blocks `parse` produces.
 
-use crate::expr::{char_literal_to_hex, eval_asm, has_star_pc_ref, js_and, substitute_star_pc, IdentRule};
+use crate::expr::{char_literal_to_hex, eval_asm, IndexedExpr, has_star_pc_ref, js_and, substitute_star_pc, IdentRule};
 use crate::num::{is_hex, is_ident, js_parse_int, parse_address_value, parse_number_by_base, to_uint8};
 use crate::opcodes::OPCODES;
 pub use crate::msg::Msg;
 use crate::parse::{Base, Block, Kind, MemOp, Mode};
 use regex::Regex;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 macro_rules! regex {
     ($p:expr) => {{
@@ -22,12 +22,18 @@ macro_rules! regex {
 pub struct Labels {
     order: Vec<String>,
     values: HashMap<String, f64>,
+    /// every name, its lower and its upper case form → the last entry of `order` it stands for
+    forms: HashMap<String, usize>,
 }
 
 impl Labels {
     pub fn set(&mut self, name: &str, value: f64) {
         if !self.values.contains_key(name) {
+            let at = self.order.len();
             self.order.push(name.to_string());
+            for form in [name.to_string(), name.to_lowercase(), name.to_uppercase()] {
+                self.forms.insert(form, at);
+            }
         }
         self.values.insert(name.to_string(), value);
     }
@@ -44,7 +50,7 @@ impl Labels {
     /// The `resolved` object of the local evaluators: every label under its name, lower and
     /// upper case form, later entries winning.
     fn folded(&self, name: &str) -> Option<f64> {
-        self.order.iter().rev().find(|k| *k == name || k.to_lowercase() == name || k.to_uppercase() == name).map(|k| self.values[k])
+        self.forms.get(name).map(|&at| self.values[&self.order[at]])
     }
     pub fn iter(&self) -> impl Iterator<Item = (&str, f64)> {
         self.order.iter().map(|k| (k.as_str(), self.values[k]))
@@ -61,11 +67,11 @@ struct ConstEntry {
 }
 
 pub struct Line {
-    pub block: Block,
+    pub block: Arc<Block>,
     pub address: i64,
     pub size: i64,
     pub skipped: bool,
-    meta: Meta,
+    meta: Arc<Meta>,
 }
 
 /// What getProgramLayout adds to a block while it expands the program.
@@ -151,12 +157,33 @@ struct Macro {
     body: Vec<Block>,
     /// per body block: the included file it comes from (`_macroInclude`, for the debugger files)
     files: Vec<Option<String>>,
+    /// the labels and LOOP labels of the body, unique per call: (name, the name as the pattern
+    /// it is in the JS — None when it is plain text)
+    locals: Vec<(String, Option<Regex>)>,
+}
+
+/// What the layouts of one program have in common, whatever their origin.
+struct Shared {
+    /// the constants as the program gives them (a layout updates its assembler's own copy)
+    consts: Vec<ConstEntry>,
+    /// lower case name → its entries in `consts`, in order
+    const_index: HashMap<String, Vec<usize>>,
+    defines: Vec<String>,
+    macros: HashMap<String, Macro>,
+    prepared: OnceLock<Vec<Prepared>>,
+}
+
+/// A block of the expanded program before it has an address.
+struct Prepared {
+    block: Arc<Block>,
+    meta: Arc<Meta>,
+    size: i64,
+    skipped: bool,
 }
 
 pub struct Assembler {
+    shared: Arc<Shared>,
     consts: Vec<ConstEntry>,
-    defines: Vec<String>,
-    macros: HashMap<String, Macro>,
     pub labels: Labels,
     anon: Vec<i64>,
     /// data-macro labels whose target is a label defined later: (label, target)
@@ -233,8 +260,9 @@ impl Image {
 }
 
 impl Assembler {
+    /// The methods that take a `program` must get this one.
     pub fn new(program: &[Block]) -> Self {
-        let consts = program
+        let consts: Vec<ConstEntry> = program
             .iter()
             .filter_map(|b| match &b.kind {
                 Kind::Const { name, raw, base, value } => Some(ConstEntry { name: name.clone(), raw: raw.clone(), base: *base, value: *value }),
@@ -249,12 +277,25 @@ impl Assembler {
             })
             .flatten()
             .collect();
-        Assembler { consts, defines, macros: user_macros(program), labels: Labels::default(), anon: Vec::new(), pending: Vec::new() }
+        let mut const_index: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, c) in consts.iter().enumerate() {
+            const_index.entry(c.name.to_lowercase()).or_default().push(i);
+        }
+        Self::of(Arc::new(Shared { consts, const_index, defines, macros: user_macros(program), prepared: OnceLock::new() }))
+    }
+
+    fn of(shared: Arc<Shared>) -> Self {
+        Assembler { consts: shared.consts.clone(), shared, labels: Labels::default(), anon: Vec::new(), pending: Vec::new() }
+    }
+
+    /// An assembler of the same program as `new` gives it, without expanding the program again.
+    pub fn fresh(&self) -> Self {
+        Self::of(self.shared.clone())
     }
 
     /// The build report's numbers: (constants, user macros, defined symbols).
     pub fn counts(&self) -> (usize, usize, usize) {
-        (self.consts.len(), self.macros.len(), self.defines.len())
+        (self.consts.len(), self.shared.macros.len(), self.shared.defines.len())
     }
 
     /// `resolveProgramConstValue`
@@ -264,10 +305,8 @@ impl Assembler {
             return None;
         }
         let lower = target.to_lowercase();
-        for c in &self.consts {
-            if c.name.to_lowercase() != lower {
-                continue;
-            }
+        for &i in self.shared.const_index.get(&lower)? {
+            let c = &self.consts[i];
             if let Some(v) = c.value {
                 if !v.is_nan() {
                     return Some(v);
@@ -306,6 +345,13 @@ impl Assembler {
                 .or_else(|| self.const_value(n))
         };
         eval_asm(expr, IdentRule::Word, &names, false)
+    }
+
+    /// `eval_folded` of an expression for many values of `i` / `I`: rewritten and tokenized once.
+    /// None: it cannot be shared (or not be resolved), evaluate it value by value.
+    fn indexed_expr(&self, expr: &str) -> Option<IndexedExpr> {
+        let names = |n: &str| self.labels.folded(n).or_else(|| self.const_value(n));
+        IndexedExpr::new(expr, IdentRule::Word, &names)
     }
 
     /// `resolveProgramValueWithConst`
@@ -706,7 +752,7 @@ impl Assembler {
             if depth >= INCLUDE_MAX_DEPTH {
                 return 0;
             }
-            self.macros.get(name).map(|m| m.body.iter().map(|b| self.size_at(b, depth + 1)).sum()).unwrap_or(0)
+            self.shared.macros.get(name).map(|m| m.body.iter().map(|b| self.size_at(b, depth + 1)).sum()).unwrap_or(0)
         };
         match &block.kind {
             Kind::LongBranch { .. } => 5,
@@ -794,7 +840,7 @@ impl Assembler {
             }
             // an INVOKE (or a bare macro name) left unexpanded: the size of the body
             Kind::Invoke { name, .. } => body(name),
-            Kind::Instr { mnem, .. } if self.macros.contains_key(mnem) => body(mnem),
+            Kind::Instr { mnem, .. } if self.shared.macros.contains_key(mnem) => body(mnem),
             Kind::Instr { mode, .. } => mode.size(),
             _ => 0,
         }
@@ -804,7 +850,7 @@ impl Assembler {
     fn if_active(&self, condition: &str) -> Option<bool> {
         let cond = condition.trim();
         if is_ident(cond) {
-            if self.defines.iter().any(|d| d == cond) {
+            if self.shared.defines.iter().any(|d| d == cond) {
                 return Some(true);
             }
             return Some(matches!(self.const_value(cond), Some(v) if v != 0.0));
@@ -920,34 +966,20 @@ impl Assembler {
         }
         let (name, args) = match &b.kind {
             Kind::Invoke { name, args } => (name.clone(), args.clone()),
-            Kind::Instr { mnem, .. } if self.macros.contains_key(mnem) => (mnem.clone(), String::new()),
+            Kind::Instr { mnem, .. } if self.shared.macros.contains_key(mnem) => (mnem.clone(), String::new()),
             _ => {
                 out.push((b.clone(), plain));
                 return;
             }
         };
-        let Some(mac) = self.macros.get(&name) else {
+        let Some(mac) = self.shared.macros.get(&name) else {
             out.push((b.clone(), plain));
             return;
         };
         *invocations += 1;
         let invocation = *invocations;
         let suffix = format!("__m{:08x}", invocation);
-        let mut locals: Vec<String> = Vec::new();
-        for mb in &mac.body {
-            if let Kind::Label { name, .. } = &mb.kind {
-                if !locals.contains(name) {
-                    locals.push(name.clone());
-                }
-            }
-        }
-        for mb in &mac.body {
-            if let Kind::Loop { label, .. } = &mb.kind {
-                if !locals.contains(label) {
-                    locals.push(label.clone());
-                }
-            }
-        }
+        let is_local = |name: &String| mac.locals.iter().any(|(l, _)| l == name);
         let arg_list: Vec<String> = split_macro_invoke_args(&args).iter().map(|a| normalize_macro_invoke_arg(a)).collect();
         let mut subst: Vec<(String, String)> = Vec::new();
         for (i, p) in mac.params.iter().enumerate() {
@@ -976,14 +1008,14 @@ impl Assembler {
             for (p, v) in &subst {
                 r = js_replace_literal(&r, &format!("{{{p}}}"), v);
                 let bare = buffers.iter().find(|(b, _)| b == p).map(|(_, l)| l.clone()).unwrap_or_else(|| v.clone());
-                r = replace_word(&r, p, |_| bare.clone(), false);
+                r = replace_word(&r, p, |_| bare.clone(), None);
             }
             r
         };
         let rewrite = |raw: &str| -> String {
             let mut r = apply(raw);
-            for l in &locals {
-                r = replace_word(&r, l, |_| format!("{l}{suffix}"), true);
+            for (l, pattern) in &mac.locals {
+                r = replace_word(&r, l, |_| format!("{l}{suffix}"), pattern.as_ref());
             }
             r
         };
@@ -992,7 +1024,7 @@ impl Assembler {
             let mut e = mb.clone();
             let mut buffer = None;
             match &mut e.kind {
-                Kind::Label { name, .. } if locals.contains(name) => *name = format!("{name}{suffix}"),
+                Kind::Label { name, .. } if is_local(name) => *name = format!("{name}{suffix}"),
                 Kind::Instr { mnem, mode, raw, base, display, .. } => {
                     if !raw.is_empty() {
                         let new_raw = rewrite(raw);
@@ -1037,8 +1069,8 @@ impl Assembler {
                         *raw = rewrite(raw);
                     }
                 }
-                Kind::Loop { label, .. } if locals.contains(label) => *label = format!("{label}{suffix}"),
-                Kind::Next { label, .. } if locals.contains(label) => *label = format!("{label}{suffix}"),
+                Kind::Loop { label, .. } if is_local(label) => *label = format!("{label}{suffix}"),
+                Kind::Next { label, .. } if is_local(label) => *label = format!("{label}{suffix}"),
                 // the runtime IF / WHILE / REPEAT labels: unique per call
                 Kind::RtCmp { raw, target, start, .. } => {
                     if !raw.is_empty() {
@@ -1086,7 +1118,7 @@ impl Assembler {
                 Kind::Instr { mnem, .. } => Some(mnem),
                 _ => None,
             };
-            if inner.is_some_and(|n| self.macros.contains_key(n)) {
+            if inner.is_some_and(|n| self.shared.macros.contains_key(n)) {
                 if depth >= INCLUDE_MAX_DEPTH {
                     out.push((e, Meta { too_deep: true, ..meta }));
                 } else {
@@ -1098,8 +1130,9 @@ impl Assembler {
         }
     }
 
-    /// `getProgramLayout` (origin = the first ORG, or the override of the autostart build).
-    pub fn layout(&self, program: &[Block], origin: i64, override_origin: bool) -> Result<Vec<Line>, CompileError> {
+    /// The part of `getProgramLayout` that does not depend on the origin: the expanded program with
+    /// the size of every block.
+    fn prepare(&self, program: &[Block]) -> Vec<Prepared> {
         let mut expanded = self.expand(program);
         scope_local_labels(&mut expanded);
 
@@ -1154,15 +1187,35 @@ impl Assembler {
             }
         }
 
+        expanded
+            .into_iter()
+            .zip(skipped)
+            .map(|((block, meta), skipped)| {
+                let size = if meta.header || meta.too_deep { 0 } else { self.size(&block) };
+                Prepared { block: Arc::new(block), meta: Arc::new(meta), size, skipped }
+            })
+            .collect()
+    }
+
+    /// `getProgramLayout` (origin = the first ORG, or the override of the autostart build).
+    pub fn layout(&self, program: &[Block], origin: i64, override_origin: bool) -> Result<Vec<Line>, CompileError> {
+        // a constant an earlier layout resolved can change the sizes: only the first one is shared
+        let own;
+        let prepared = if self.labels.order.is_empty() {
+            self.shared.prepared.get_or_init(|| self.prepare(program))
+        } else {
+            own = self.prepare(program);
+            &own
+        };
         let mut cursor = origin;
         let mut saved: Option<i64> = None;
-        let mut lines = Vec::new();
-        for (i, (block, meta)) in expanded.into_iter().enumerate() {
-            let mut size = if meta.header || meta.too_deep { 0 } else { self.size(&block) };
+        let mut lines = Vec::with_capacity(prepared.len());
+        for Prepared { block, meta, size, skipped } in prepared {
+            let (block, meta, mut size) = (block.clone(), meta.clone(), *size);
             if size == i64::MIN {
                 return Err(CompileError::new(block.line, "FILL: the count cannot be resolved while laying out"));
             }
-            if skipped[i] {
+            if *skipped {
                 lines.push(Line { block, address: cursor, size: 0, skipped: true, meta });
                 continue;
             }
@@ -1205,7 +1258,7 @@ impl Assembler {
             if line.meta.auto_buffer.is_none() {
                 continue;
             }
-            let Kind::Mem { op, addr, raw, offset, lower, null_term, .. } = &mut line.block.kind else { continue };
+            let Kind::Mem { op, addr, raw, offset, lower, null_term, .. } = &mut Arc::make_mut(&mut line.block).kind else { continue };
             let len = match op {
                 MemOp::Petscii => encode_petscii(raw, *lower).len() + usize::from(*null_term),
                 MemOp::String => encode_text(raw, false).len(),
@@ -1214,7 +1267,7 @@ impl Assembler {
                 MemOp::Data | MemOp::RawBytes => self.byte_values(raw, Base::Hex, None).len(),
             };
             let _ = offset;
-            line.meta.auto_buffer_address = Some(buffer_cursor);
+            Arc::make_mut(&mut line.meta).auto_buffer_address = Some(buffer_cursor);
             *addr = format!("${:04X}", buffer_cursor);
             buffer_cursor += len as i64;
         }
@@ -1316,7 +1369,7 @@ impl Assembler {
                     Some(n)
                 } else {
                     let addr = line.address as f64;
-                    self.eval_folded(raw, Some(&self.labels.clone()), &[("i", addr), ("I", addr)]).map(|v| js_and(v, 0xFFFF) as f64)
+                    self.eval_folded(raw, Some(&self.labels), &[("i", addr), ("I", addr)]).map(|v| js_and(v, 0xFFFF) as f64)
                 };
                 if let Some(v) = value {
                     if let Some(ci) = line.meta.const_index {
@@ -1339,25 +1392,28 @@ impl Assembler {
     pub fn debug_info(&mut self, program: &[Block], origin: i64) -> Result<DebugInfo, CompileError> {
         let lines = self.layout(program, origin, true)?;
         let mut symbols: Vec<(String, i64)> = Vec::new();
-        let push = |symbols: &mut Vec<(String, i64)>, name: &str, address: f64| {
+        let mut known: HashMap<String, i64> = HashMap::new();
+        let mut push = |known: &mut HashMap<String, i64>, name: &str, address: f64| {
             let name = name.trim();
-            if !name.is_empty() && address.is_finite() && !symbols.iter().any(|(n, _)| n == name) {
-                symbols.push((name.to_string(), js_and(address, 0xFFFF)));
+            if !name.is_empty() && address.is_finite() && !known.contains_key(name) {
+                let address = js_and(address, 0xFFFF);
+                known.insert(name.to_string(), address);
+                symbols.push((name.to_string(), address));
             }
         };
         for line in &lines {
             self.add_labels(line);
             let a = line.address as f64;
             match &line.block.kind {
-                Kind::Label { name, offset, .. } if !name.is_empty() => push(&mut symbols, name, ((line.address + offset) & 0xFFFF) as f64),
-                Kind::Loop { label, .. } | Kind::For { label, .. } if !label.is_empty() => push(&mut symbols, label, a + 2.0),
+                Kind::Label { name, offset, .. } if !name.is_empty() => push(&mut known, name, ((line.address + offset) & 0xFFFF) as f64),
+                Kind::Loop { label, .. } | Kind::For { label, .. } if !label.is_empty() => push(&mut known, label, a + 2.0),
                 _ => {}
             }
             if let Some(label) = &line.meta.auto_buffer {
-                push(&mut symbols, label, a);
+                push(&mut known, label, a);
             }
             match &line.block.kind {
-                Kind::Table { name, .. } if !name.is_empty() => push(&mut symbols, name, a),
+                Kind::Table { name, .. } if !name.is_empty() => push(&mut known, name, a),
                 Kind::Const { name, raw, value, .. } if !name.is_empty() => {
                     // the block's constValue: the top-level const is the one the layout resolved
                     let own = match line.meta.const_index {
@@ -1366,15 +1422,15 @@ impl Assembler {
                     };
                     let v = own.filter(|v| v.is_finite()).or_else(|| {
                         let t = raw.trim();
-                        parse_address_value(t).or_else(|| is_ident(t).then(|| symbols.iter().find(|(n, _)| n == t).map(|(_, v)| *v as f64)).flatten())
+                        parse_address_value(t).or_else(|| is_ident(t).then(|| known.get(t).map(|v| *v as f64)).flatten())
                     });
                     if let Some(v) = v {
-                        push(&mut symbols, name, v);
+                        push(&mut known, name, v);
                     }
                 }
                 Kind::Var { name, .. } if !name.is_empty() => {
                     if let Some(v) = line.meta.var_address {
-                        push(&mut symbols, name, v as f64);
+                        push(&mut known, name, v as f64);
                     }
                 }
                 _ => {}
@@ -1409,7 +1465,8 @@ impl Assembler {
         }
         self.anon = lines.iter().filter(|l| matches!(l.block.kind, Kind::AnonLabel) && !l.skipped).map(|l| l.address).collect();
         self.anon.sort();
-        let mut defined: Vec<(String, f64)> = Vec::new();
+        // the first value of a name
+        let mut defined: HashMap<String, f64> = HashMap::new();
         Ok(lines
             .iter()
             .map(|line| {
@@ -1426,14 +1483,14 @@ impl Assembler {
                         };
                         let v = own.filter(|v| v.is_finite()).or_else(|| {
                             let t = raw.trim();
-                            parse_address_value(t).or_else(|| is_ident(t).then(|| defined.iter().find(|(n, _)| n == t).map(|(_, v)| *v)).flatten())
+                            parse_address_value(t).or_else(|| is_ident(t).then(|| defined.get(t).copied()).flatten())
                         });
                         (Some(name.clone()), v.map(|v| js_and(v, 0xFFFF)))
                     }
                     _ => (None, None),
                 };
                 if let (Some(n), Some(v)) = (&name, value) {
-                    defined.push((n.clone(), v as f64));
+                    defined.entry(n.clone()).or_insert(v as f64);
                 }
                 let kind = match &line.block.kind {
                     Kind::Instr { .. } => "instr",
@@ -1647,7 +1704,7 @@ impl Assembler {
                     .p("depth", INCLUDE_MAX_DEPTH));
             }
             return Err(match &line.meta.from_macro {
-                Some(outer) if self.macros.contains_key(name) => {
+                Some(outer) if self.shared.macros.contains_key(name) => {
                     Msg::keyed("compileNestedMacro", format!("calling macro {name} inside macro {outer} is not supported: macros expand one level deep")).p("name", name).p("outer", outer)
                 }
                 _ => Msg::keyed("compileUnknownMacro", format!("unknown macro: {name}")).p("name", name),
@@ -2350,7 +2407,7 @@ impl Assembler {
                 _ => Err("RAND: invalid seed address".into()),
             },
             // a bare macro name left unexpanded inside a macro body: no bytes (as in JS)
-            Kind::Instr { mnem, .. } if self.macros.contains_key(mnem) && !OPCODES.iter().any(|(m, _, _)| m == mnem) => Ok(Vec::new()),
+            Kind::Instr { mnem, .. } if self.shared.macros.contains_key(mnem) && !OPCODES.iter().any(|(m, _, _)| m == mnem) => Ok(Vec::new()),
             Kind::Byte { error: Some(e), .. } => Err(e.clone()),
             Kind::Byte { raw, base, .. } => Ok(push_all(self.byte_values(raw, *base, Some(&self.labels)))),
             Kind::Word { raw, base } => {
@@ -2370,9 +2427,12 @@ impl Assembler {
                     _ => return Err(Msg::keyed("invalidOperand", "FILL: invalid parameters").p("_prefix", "FILL")),
                 };
                 let uses_i = regex!(r"\bi\b|\bI\b").is_match(&value_expr);
+                let indexed = if value.is_finite() && !uses_i { None } else { self.indexed_expr(&value_expr) };
                 let mut out = Vec::with_capacity(count as usize);
                 for i in 0..count {
-                    let v = if value.is_finite() && !uses_i {
+                    let v = if let Some(e) = &indexed {
+                        e.eval(i as f64)
+                    } else if value.is_finite() && !uses_i {
                         Some(value)
                     } else {
                         self.eval_folded(&value_expr, Some(&self.labels), &[("i", i as f64), ("I", i as f64)])
@@ -2824,7 +2884,9 @@ fn user_macros(top: &[Block]) -> HashMap<String, Macro> {
                 if let Some((s, name, params)) = start.take() {
                     if !name.is_empty() {
                         let params = params.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-                        macros.insert(name, Macro { params, body: program[s + 1..i].to_vec(), files: files[s + 1..i].to_vec() });
+                        let body = program[s + 1..i].to_vec();
+                        let locals = macro_locals(&body);
+                        macros.insert(name, Macro { params, body, files: files[s + 1..i].to_vec(), locals });
                     }
                 }
             }
@@ -2832,6 +2894,22 @@ fn user_macros(top: &[Block]) -> HashMap<String, Macro> {
         }
     }
     macros
+}
+
+/// The names a macro body defines: its labels, then its LOOP labels.
+fn macro_locals(body: &[Block]) -> Vec<(String, Option<Regex>)> {
+    let labels = body.iter().filter_map(|b| if let Kind::Label { name, .. } = &b.kind { Some(name) } else { None });
+    let loops = body.iter().filter_map(|b| if let Kind::Loop { label, .. } = &b.kind { Some(label) } else { None });
+    let mut locals: Vec<(String, Option<Regex>)> = Vec::new();
+    for name in labels.chain(loops) {
+        if !locals.iter().any(|(l, _)| l == name) {
+            // a name of word characters matches only itself: no pattern needed
+            let plain = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+            let pattern = if plain { None } else { Regex::new(&format!("^(?:{name})")).ok() };
+            locals.push((name.clone(), pattern));
+        }
+    }
+    locals
 }
 
 /// `splitMacroInvokeArgs`: commas outside quotes, empty parts dropped.
@@ -2940,12 +3018,11 @@ fn js_replace_literal(s: &str, needle: &str, replacement: &str) -> String {
 /// `s.replace(/(?<![A-Za-z0-9_])<pattern>(?![A-Za-z0-9_])/g, replacement)`. A label pattern is
 /// used as JS uses it, unescaped (its `.` matches any character); `f` gives the replacement text
 /// for the matched text, which then goes through the JS `$` rules.
-fn replace_word(s: &str, pattern: &str, f: impl Fn(&str) -> String, regex_pattern: bool) -> String {
+fn replace_word(s: &str, pattern: &str, f: impl Fn(&str) -> String, re: Option<&Regex>) -> String {
     if pattern.is_empty() {
         return s.to_string();
     }
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let re = if regex_pattern { Regex::new(&format!("^(?:{pattern})")).ok() } else { None };
     let b = s.as_bytes();
     let mut out = String::new();
     let mut last = 0;
@@ -2955,7 +3032,7 @@ fn replace_word(s: &str, pattern: &str, f: impl Fn(&str) -> String, regex_patter
             i += 1;
             continue;
         }
-        let len = match &re {
+        let len = match re {
             Some(re) => re.find(&s[i..]).map(|m| m.end()),
             None => s[i..].starts_with(pattern).then_some(pattern.len()),
         };

@@ -65,6 +65,8 @@ pub fn js_num_string(n: f64) -> String {
 enum Tok {
     Num(f64),
     Id(String),
+    /// the loop counter of an `IndexedExpr`
+    Index,
     Op(&'static str),
 }
 
@@ -155,9 +157,11 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
     Some(out)
 }
 
-struct Parser {
-    toks: Vec<Tok>,
+struct Parser<'a> {
+    toks: &'a [Tok],
     i: usize,
+    /// the value of `Tok::Index`
+    index: f64,
 }
 
 const LEVELS: [&[&str]; 10] = [
@@ -173,7 +177,7 @@ const LEVELS: [&[&str]; 10] = [
     &["*", "/", "%"],
 ];
 
-impl Parser {
+impl Parser<'_> {
     fn peek_op(&self) -> Option<&'static str> {
         match self.toks.get(self.i) {
             Some(Tok::Op(o)) => Some(o),
@@ -239,10 +243,12 @@ impl Parser {
         self.primary()
     }
     fn primary(&mut self) -> Option<Value> {
-        let t = self.toks.get(self.i)?.clone();
+        let toks = self.toks;
+        let t = toks.get(self.i)?;
         self.i += 1;
         match t {
-            Tok::Num(n) => Some(Value::Num(n)),
+            Tok::Num(n) => Some(Value::Num(*n)),
+            Tok::Index => Some(Value::Num(self.index)),
             Tok::Op("(") => {
                 let v = self.ternary()?;
                 self.eat(")")?;
@@ -335,8 +341,11 @@ fn apply(op: &str, a: Value, b: Value) -> Option<Value> {
 
 /// `_evalJsExprSafe`: None where the JS version throws.
 pub fn eval_js(src: &str) -> Option<Value> {
-    let toks = tokenize(src)?;
-    let mut p = Parser { toks, i: 0 };
+    eval_tokens(&tokenize(src)?, 0.0)
+}
+
+fn eval_tokens(toks: &[Tok], index: f64) -> Option<Value> {
+    let mut p = Parser { toks, i: 0, index };
     let v = p.ternary()?;
     if p.i != p.toks.len() {
         return None;
@@ -378,6 +387,52 @@ macro_rules! regex {
 /// The text pipeline shared by the JS evaluators. Returns None for an unknown name or a
 /// syntax error; `bool_to_num` is `_evalAsmExpr`'s comparison normalisation (others give null).
 pub fn eval_asm(expr: &str, rule: IdentRule, names: &dyn Names, bool_to_num: bool) -> Option<f64> {
+    let text = rewrite(expr, rule, &|name| names.lookup(name).map(js_num_string))?;
+    match eval_js(&text)? {
+        Value::Num(n) if n.is_finite() => Some(n),
+        Value::Bool(b) if bool_to_num => Some(b as i32 as f64),
+        _ => None,
+    }
+}
+
+/// An expression of the loop counter `i` / `I`, rewritten and tokenized once:
+/// `eval(n)` = `eval_asm` (without `bool_to_num`) with `i` and `I` naming the integer n >= 0.
+pub struct IndexedExpr {
+    toks: Vec<Tok>,
+}
+
+const INDEX_NAME: &str = "__INDEX__";
+
+impl IndexedExpr {
+    /// None for an unknown name, a syntax error, or a counter that is part of a number
+    /// (`i.5`: the text decides what it means).
+    pub fn new(expr: &str, rule: IdentRule, names: &dyn Names) -> Option<IndexedExpr> {
+        let text = rewrite(expr, rule, &|name| match name {
+            "i" | "I" => Some(INDEX_NAME.to_string()),
+            _ => names.lookup(name).map(js_num_string),
+        })?;
+        if text.contains(&format!(".{INDEX_NAME}")) || text.contains(&format!("{INDEX_NAME}.")) {
+            return None;
+        }
+        let mut toks = tokenize(&text)?;
+        for t in &mut toks {
+            if matches!(t, Tok::Id(name) if name == INDEX_NAME) {
+                *t = Tok::Index;
+            }
+        }
+        Some(IndexedExpr { toks })
+    }
+
+    pub fn eval(&self, index: f64) -> Option<f64> {
+        match eval_tokens(&self.toks, index)? {
+            Value::Num(n) if n.is_finite() => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// The text `eval_js` gets: names replaced by what `resolve_name` writes for them (None: unknown).
+fn rewrite(expr: &str, rule: IdentRule, resolve_name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let mut text = expr.trim().to_string();
     if text.is_empty() {
         return None;
@@ -420,8 +475,8 @@ pub fn eval_asm(expr: &str, rule: IdentRule, names: &dyn Names, bool_to_num: boo
         if name.len() > 2 && name.starts_with("0x") && name[2..].chars().all(|c| c.is_ascii_hexdigit()) {
             return name.to_string();
         }
-        match names.lookup(name) {
-            Some(v) => js_num_string(v),
+        match resolve_name(name) {
+            Some(v) => v,
             None => {
                 *unknown = true;
                 String::new()
@@ -464,15 +519,14 @@ pub fn eval_asm(expr: &str, rule: IdentRule, names: &dyn Names, bool_to_num: boo
     ] {
         text = text.replace(from, to);
     }
-    match eval_js(&text)? {
-        Value::Num(n) if n.is_finite() => Some(n),
-        Value::Bool(b) if bool_to_num => Some(b as i32 as f64),
-        _ => None,
-    }
+    Some(text)
 }
 
 /// 'A' → $41: a character literal is its ASCII / PETSCII code (`_charLiteralToHex`).
 pub fn char_literal_to_hex(text: &str) -> String {
+    if !text.contains('\'') {
+        return text.to_string();
+    }
     regex!(r"'([^'])'")
         .replace_all(text, |c: &regex::Captures| {
             let ch = c[1].chars().next().unwrap();
@@ -545,6 +599,24 @@ mod tests {
         assert_eq!(eval_asm("1 < 2", IdentRule::Dotted, &none, true), Some(1.0));
         assert_eq!(eval_asm("1 < 2", IdentRule::Word, &none, false), None);
         assert_eq!(eval_asm("foo", IdentRule::Word, &none, false), None);
+    }
+
+    #[test]
+    fn indexed_expr_is_eval_asm_per_value() {
+        let names = |n: &str| if n == "neg" { Some(-3.5) } else { None };
+        for expr in [
+            "i", "I*2+1", "$i", "<i", ">(i*300)", "round(127+127*sin(i*2*PI/256))", "i%3", "%101+i", "i&$0F", "2**i", "-i", "i*neg", "i-neg", "i/0", "i<3",
+            "i<3 ? 1 : i", "max(i,5)", "i.5", "1.i", "i i", "i(2)", "(i", "foo+i", "~i^255", "i >> 1", "",
+        ] {
+            let shared = IndexedExpr::new(expr, IdentRule::Word, &names);
+            for i in [0.0, 1.0, 7.0, 255.0, 65535.0] {
+                let one = eval_asm(expr, IdentRule::Word, &|n: &str| if n == "i" || n == "I" { Some(i) } else { names(n) }, false);
+                match &shared {
+                    Some(e) => assert_eq!(e.eval(i), one, "{expr} at {i}"),
+                    None => assert!(one.is_none() || expr.contains('.'), "{expr} at {i}"),
+                }
+            }
+        }
     }
 
     #[test]

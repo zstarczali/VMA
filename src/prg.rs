@@ -213,7 +213,12 @@ pub fn build_prg(program: &[Block], basic_stub: bool) -> Result<Vec<u8>, Compile
 /// The PRG and the debugger view of it: `_buildDebuggerSidecarPayload` lays the program out again at
 /// `_getDebuggerCodeOrigin` (the SYS address, else the PRG's load address); that origin is returned too.
 pub fn build_prg_debug(program: &[Block], basic_stub: bool) -> Result<(Built, crate::asm::DebugInfo, i64), CompileError> {
-    let built = build_prg_full(program, basic_stub)?;
+    build_prg_debug_with(&Assembler::new(program), program, basic_stub)
+}
+
+/// `build_prg_debug` with the assembler of the program (only its `fresh` ones are used).
+pub(crate) fn build_prg_debug_with(base: &Assembler, program: &[Block], basic_stub: bool) -> Result<(Built, crate::asm::DebugInfo, i64), CompileError> {
+    let built = build_prg_with(base, program, basic_stub)?;
     let origin = match built.sys_address {
         Some(sys) => sys,
         None if built.prg.len() >= 2 => built.prg[0] as i64 | ((built.prg[1] as i64) << 8),
@@ -222,7 +227,7 @@ pub fn build_prg_debug(program: &[Block], basic_stub: bool) -> Result<(Built, cr
             if o == 0x0801 { 0xC000 } else { o }
         }
     };
-    let info = Assembler::new(program).debug_info(program, origin)?;
+    let info = base.fresh().debug_info(program, origin)?;
     Ok((built, info, origin))
 }
 
@@ -252,8 +257,12 @@ pub fn code_origin(program: &[Block], basic_stub: bool) -> i64 {
 
 /// `_buildAutostartPrgCore` with its `sysAddress`.
 pub fn build_prg_full(program: &[Block], basic_stub: bool) -> Result<Built, CompileError> {
+    build_prg_with(&Assembler::new(program), program, basic_stub)
+}
+
+fn build_prg_with(base: &Assembler, program: &[Block], basic_stub: bool) -> Result<Built, CompileError> {
     let origin = origin_of(program);
-    let prg = |origin: i64, overridden: bool| -> Result<Image, CompileError> { Assembler::new(program).assemble(program, origin, overridden) };
+    let prg = |origin: i64, overridden: bool| -> Result<Image, CompileError> { base.fresh().assemble(program, origin, overridden) };
     if let Some(sys) = embedded_sys_address(program) {
         // $0801: the source's own stub stays there even when it is not the first ORG.
         return prg(0x0801, true).map(|i| Built { prg: prg_of(&i), sys_address: Some(sys), segments: i.segments(), entry: sys });

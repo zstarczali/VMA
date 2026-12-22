@@ -213,6 +213,76 @@ macro_rules! regex {
     }};
 }
 
+/// A line rule: its regex is compiled (and run) only for a line that can match it. Most rules start
+/// with a directive name; a program uses a few of them, and compiling all took longer than the build.
+struct Rule {
+    pattern: &'static str,
+    cell: OnceLock<Regex>,
+}
+
+macro_rules! rule {
+    ($p:expr) => {{
+        static RULE: Rule = Rule { pattern: $p, cell: OnceLock::new() };
+        &RULE
+    }};
+}
+
+impl Rule {
+    fn regex(&self) -> &Regex {
+        self.cell.get_or_init(|| Regex::new(self.pattern).unwrap())
+    }
+    fn captures<'h>(&self, line: &'h str) -> Option<regex::Captures<'h>> {
+        if may_match(self.pattern, line) { self.regex().captures(line) } else { None }
+    }
+    fn is_match(&self, line: &str) -> bool {
+        may_match(self.pattern, line) && self.regex().is_match(line)
+    }
+}
+
+/// false: `line` cannot match `pattern`, read off the directive name(s) the pattern starts with —
+/// `(?i)^\.name…`, `(?i)^\.(a|b)…`, the dot optional or not. true: the regex decides.
+fn may_match(pattern: &str, line: &str) -> bool {
+    let Some(p) = pattern.strip_prefix(r"(?i)^\.") else { return true };
+    let (p, line) = match (p.strip_prefix('?'), line.strip_prefix('.')) {
+        (Some(p), rest) => (p, rest.unwrap_or(line)),
+        (None, Some(rest)) => (p, rest),
+        (None, None) => return false,
+    };
+    let is_name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let repeats = |rest: &str| rest.starts_with(['?', '*', '{']);
+    if let Some(group) = p.strip_prefix("(?:").or_else(|| p.strip_prefix('(')) {
+        return match group.split_once(')') {
+            Some((names, rest)) if !repeats(rest) && names.chars().all(|c| is_name(c) || c == '|') => names.split('|').any(|n| starts_with_name(line, n)),
+            _ => true,
+        };
+    }
+    let end = p.find(|c| !is_name(c) && c != ':').unwrap_or(p.len());
+    // the last character may be optional
+    let end = if repeats(&p[end..]) { end.saturating_sub(1) } else { end };
+    starts_with_name(line, &p[..end])
+}
+
+/// Does `line` start with `name` (lower case), in any case? Also true when a character outside
+/// ASCII is in the way: `(?i)` matches a few of them with a letter (`ſ` = s).
+fn starts_with_name(line: &str, name: &str) -> bool {
+    let mut bytes = line.bytes();
+    for n in name.bytes() {
+        match bytes.next() {
+            Some(b) if !b.is_ascii() => return true,
+            Some(b) if b.to_ascii_lowercase() == n => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The captures of a regex that is only looked at when `$can` holds (what every match needs).
+macro_rules! captures_if {
+    ($can:expr, $p:expr, $text:expr) => {
+        if $can { regex!($p).captures($text) } else { None }
+    };
+}
+
 /// `_splitAsmLineComment`: (code, comment text)
 pub fn split_comment(raw: &str) -> (&str, &str) {
     let b = raw.as_bytes();
@@ -244,19 +314,20 @@ pub fn split_comment(raw: &str) -> (&str, &str) {
 /// `_kickScopeRewrite`: labels defined inside `name: {` … `}` become `.label` locals.
 fn kick_scope_rewrite(lines: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    let open_re = regex!(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*\{\s*$");
-    let close_re = regex!(r"^\s*\}\s*$");
     let mut open = Vec::new();
     let mut scopes = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let (code, _) = split_comment(raw);
-        if open_re.is_match(code) {
+        if code.contains('{') && regex!(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*\{\s*$").is_match(code) {
             open.push(i);
-        } else if close_re.is_match(code) {
+        } else if code.contains('}') && regex!(r"^\s*\}\s*$").is_match(code) {
             if let Some(start) = open.pop() {
                 scopes.push((start, i));
             }
         }
+    }
+    if scopes.is_empty() {
+        return out;
     }
     let def_re = regex!(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:");
     for (start, end) in scopes {
@@ -407,28 +478,28 @@ pub fn detect_list_base(raw_list: &str) -> (Base, String) {
     if parts.is_empty() {
         return (Base::Hex, raw_list.trim().to_string());
     }
-    let lohi = regex!(r"^[<>][A-Za-z_.][A-Za-z0-9_.]*$");
-    if parts.iter().any(|p| lohi.is_match(p)) {
+    if parts.iter().any(|p| p.starts_with(['<', '>']) && regex!(r"^[<>][A-Za-z_.][A-Za-z0-9_.]*$").is_match(p)) {
         return (Base::Dec, parts.join(","));
     }
-    let numeric = regex!(r"(?i)^(?:%[01]+|\$[0-9A-Fa-f]+|0x[0-9A-Fa-f]+|\d+)$");
-    let has_name = regex!(r"[A-Za-z_(]");
-    let strip_0x = regex!(r"(?i)^0x");
-    if parts.iter().any(|p| !numeric.is_match(p) && has_name.is_match(&strip_0x.replace(p, ""))) {
+    // the text after 0x (`get`: the second byte may be inside a character)
+    let after_0x = |p: &str| p.get(..2).filter(|x| x.eq_ignore_ascii_case("0x")).map(|_| p[2..].to_string());
+    let is_hex_part = |p: &str| (p.starts_with('$') && is_hex(&p[1..])) || after_0x(p).is_some_and(|h| is_hex(&h));
+    // a name or a parenthesis: anything but %bin, $hex, 0xhex and a decimal number
+    let has_name = |p: &str| {
+        after_0x(p).as_deref().unwrap_or(p).bytes().any(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'(')
+    };
+    if parts.iter().any(|p| has_name(p) && !is_hex_part(p)) {
         return (Base::Dec, parts.join(","));
     }
-    let is_hex_part = |p: &str| (p.starts_with('$') && is_hex(&p[1..])) || (p.len() > 2 && p[..2].eq_ignore_ascii_case("0x") && is_hex(&p[2..]));
     let all_bin = parts.iter().all(|p| p.starts_with('%') && is_bin(&p[1..]));
     let all_hex = parts.iter().all(|p| is_hex_part(p));
     let all_dec = parts.iter().all(|p| is_dec(p));
-    let stripped: Vec<String> = parts.iter().map(|p| strip_0x.replace(p.trim_start_matches(|c| c == '$' || c == '%'), "").into_owned()).collect();
     // JS strips one leading $ or %, then 0x
     let stripped: Vec<String> = parts
         .iter()
-        .zip(stripped)
-        .map(|(p, s)| {
+        .map(|p| {
             let one = if p.starts_with('$') || p.starts_with('%') { &p[1..] } else { p.as_str() };
-            if one.len() >= 2 && one[..2].eq_ignore_ascii_case("0x") { one[2..].to_string() } else { let _ = s; one.to_string() }
+            after_0x(one).unwrap_or_else(|| one.to_string())
         })
         .collect();
     if all_bin {
@@ -445,8 +516,8 @@ pub fn detect_list_base(raw_list: &str) -> (Base, String) {
             js_parse_int(b, 2)
         } else if let Some(h) = p.strip_prefix('$') {
             js_parse_int(h, 16)
-        } else if p.len() >= 2 && p[..2].eq_ignore_ascii_case("0x") {
-            js_parse_int(&p[2..], 16)
+        } else if let Some(h) = after_0x(p) {
+            js_parse_int(&h, 16)
         } else {
             js_parse_int(p, 10)
         };
@@ -528,12 +599,12 @@ pub fn make_instruction(mnemonic: &str, operand_raw: &str) -> Kind {
         }
     }
     let mut forced = "";
-    if let Some(c) = regex!(r"(?i)^\.(abs|a|zp|z)\s+(\S.*)$").captures(&operand) {
+    if let Some(c) = rule!(r"(?i)^\.(abs|a|zp|z)\s+(\S.*)$").captures(&operand) {
         forced = if c[1].to_lowercase().starts_with('a') { "abs" } else { "zp" };
         operand = c[2].trim().to_string();
     }
     let mut smc = None;
-    if let Some(c) = regex!(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$").captures(&operand) {
+    if let Some(c) = captures_if!(operand.contains(':'), r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", &operand) {
         // (?!:) after the colon and spaces
         let colon = c.get(0).unwrap().as_str().find(':').unwrap();
         let after = c.get(0).unwrap().as_str()[colon + 1..].trim_start();
@@ -549,11 +620,22 @@ pub fn make_instruction(mnemonic: &str, operand_raw: &str) -> Kind {
     let mut display = String::new();
     if !operand.is_empty() {
         let mut op = operand.clone();
-        op = regex!(r"\(\s+").replace_all(&op, "(").into_owned();
-        op = regex!(r"\s+\)").replace_all(&op, ")").into_owned();
-        op = regex!(r",\s*([XYxy])\s*$").replace_all(&op, ",$1").into_owned();
-        op = regex!(r"\s*\+\s*([\$0-9])").replace_all(&op, "+$1").into_owned();
-        op = regex!(r"\s*-\s*([\$0-9])").replace_all(&op, "-$1").into_owned();
+        if op.contains('(') {
+            op = regex!(r"\(\s+").replace_all(&op, "(").into_owned();
+        }
+        if op.contains(')') {
+            op = regex!(r"\s+\)").replace_all(&op, ")").into_owned();
+        }
+        if op.contains(',') {
+            op = regex!(r",\s*([XYxy])\s*$").replace_all(&op, ",$1").into_owned();
+        }
+        if op.contains('+') {
+            op = regex!(r"\s*\+\s*([\$0-9])").replace_all(&op, "+$1").into_owned();
+        }
+        if op.contains('-') {
+            op = regex!(r"\s*-\s*([\$0-9])").replace_all(&op, "-$1").into_owned();
+        }
+        let indexed = op.contains(',');
         let branch = is_branch(&mnem);
         let wide_or = |hex: &str, wide: Mode, narrow: Mode| {
             if hex.len() > 2 || js_parse_int(hex, 16) > 255.0 { wide } else { narrow }
@@ -575,15 +657,15 @@ pub fn make_instruction(mnemonic: &str, operand_raw: &str) -> Kind {
                 raw = val.to_string();
                 display = format!("#{val}");
             }
-        } else if let Some(c) = regex!(r"(?i)^\(\$([0-9A-Fa-f]+),X\)$").captures(&op) {
+        } else if let Some(c) = captures_if!(op.starts_with("($"), r"(?i)^\(\$([0-9A-Fa-f]+),X\)$", &op) {
             mode = Mode::IndirectX;
             raw = c[1].to_uppercase();
             display = format!("(${raw},X)");
-        } else if let Some(c) = regex!(r"(?i)^\(\$([0-9A-Fa-f]+)\),Y$").captures(&op) {
+        } else if let Some(c) = captures_if!(op.starts_with("($"), r"(?i)^\(\$([0-9A-Fa-f]+)\),Y$", &op) {
             mode = Mode::IndirectY;
             raw = c[1].to_uppercase();
             display = format!("(${raw}),Y");
-        } else if let Some(c) = regex!(r"(?i)^\(\$([0-9A-Fa-f]+)\)$").captures(&op) {
+        } else if let Some(c) = captures_if!(op.starts_with("($"), r"(?i)^\(\$([0-9A-Fa-f]+)\)$", &op) {
             mode = Mode::Indirect;
             raw = c[1].to_uppercase();
             display = format!("(${raw})");
@@ -592,45 +674,45 @@ pub fn make_instruction(mnemonic: &str, operand_raw: &str) -> Kind {
             raw = op[1..op.len() - 1].trim().to_string();
             mode = Mode::Indirect;
             display = format!("({raw})");
-        } else if let Some(c) = regex!(r"(?i)^\$([0-9A-Fa-f]+),X$").captures(&op) {
+        } else if let Some(c) = captures_if!(indexed && op.starts_with('$'), r"(?i)^\$([0-9A-Fa-f]+),X$", &op) {
             raw = c[1].to_uppercase();
             mode = wide_or(&raw, Mode::AbsoluteX, Mode::ZeroPageX);
             display = format!("${raw},X");
-        } else if let Some(c) = regex!(r"(?i)^(\d+),X$").captures(&op) {
+        } else if let Some(c) = captures_if!(indexed, r"(?i)^(\d+),X$", &op) {
             raw = c[1].to_string();
             base = Base::Dec;
             mode = if js_parse_int(&raw, 10) > 255.0 { Mode::AbsoluteX } else { Mode::ZeroPageX };
             display = format!("{raw},X");
-        } else if let Some(c) = regex!(r"(?i)^\$([0-9A-Fa-f]+),Y$").captures(&op) {
+        } else if let Some(c) = captures_if!(indexed && op.starts_with('$'), r"(?i)^\$([0-9A-Fa-f]+),Y$", &op) {
             raw = c[1].to_uppercase();
             mode = wide_or(&raw, Mode::AbsoluteY, Mode::ZeroPageY);
             display = format!("${raw},Y");
-        } else if let Some(c) = regex!(r"(?i)^(\d+),Y$").captures(&op) {
+        } else if let Some(c) = captures_if!(indexed, r"(?i)^(\d+),Y$", &op) {
             raw = c[1].to_string();
             base = Base::Dec;
             mode = if js_parse_int(&raw, 10) > 255.0 { Mode::AbsoluteY } else { Mode::ZeroPageY };
             display = format!("{raw},Y");
-        } else if let Some(c) = regex!(r"^\$([0-9A-Fa-f]+)$").captures(&op) {
+        } else if let Some(c) = captures_if!(op.starts_with('$'), r"^\$([0-9A-Fa-f]+)$", &op) {
             raw = c[1].to_uppercase();
             mode = if branch { Mode::Relative } else { wide_or(&raw, Mode::Absolute, Mode::ZeroPage) };
             display = format!("${raw}");
-        } else if let Some(c) = regex!(&format!(r"(?i)^\(({LABEL_NAME}),X\)$")).captures(&op) {
+        } else if let Some(c) = captures_if!(indexed && op.starts_with('('), &format!(r"(?i)^\(({LABEL_NAME}),X\)$"), &op) {
             raw = c[1].trim().to_string();
             mode = Mode::IndirectX;
             display = format!("({raw},X)");
-        } else if let Some(c) = regex!(&format!(r"(?i)^\(({LABEL_NAME})\),Y$")).captures(&op) {
+        } else if let Some(c) = captures_if!(indexed && op.starts_with('('), &format!(r"(?i)^\(({LABEL_NAME})\),Y$"), &op) {
             raw = c[1].trim().to_string();
             mode = Mode::IndirectY;
             display = format!("({raw}),Y");
-        } else if regex!(&format!(r"(?i)^{LABEL_NAME}(?:\s*[+-]\s*(?:\$[0-9A-Fa-f]+|\d+))?,X$")).is_match(&op) {
+        } else if indexed && regex!(&format!(r"(?i)^{LABEL_NAME}(?:\s*[+-]\s*(?:\$[0-9A-Fa-f]+|\d+))?,X$")).is_match(&op) {
             raw = op[..op.rfind(',').unwrap()].trim().to_string();
             mode = Mode::AbsoluteX;
             display = format!("{raw},X");
-        } else if regex!(&format!(r"(?i)^{LABEL_NAME}(?:\s*[+-]\s*(?:\$[0-9A-Fa-f]+|\d+))?,Y$")).is_match(&op) {
+        } else if indexed && regex!(&format!(r"(?i)^{LABEL_NAME}(?:\s*[+-]\s*(?:\$[0-9A-Fa-f]+|\d+))?,Y$")).is_match(&op) {
             raw = op[..op.rfind(',').unwrap()].trim().to_string();
             mode = Mode::AbsoluteY;
             display = format!("{raw},Y");
-        } else if regex!(r"^\.[A-Za-z][A-Za-z0-9_]*$").is_match(&op) || regex!(r"^@?[A-Za-z_][A-Za-z0-9_]*$").is_match(&op) || op == "-" || op == "+" {
+        } else if op.starts_with('.') && regex!(r"^\.[A-Za-z][A-Za-z0-9_]*$").is_match(&op) || regex!(r"^@?[A-Za-z_][A-Za-z0-9_]*$").is_match(&op) || op == "-" || op == "+" {
             raw = op.clone();
             mode = if branch { Mode::Relative } else { Mode::Absolute };
             display = op.clone();
@@ -639,7 +721,7 @@ pub fn make_instruction(mnemonic: &str, operand_raw: &str) -> Kind {
             base = Base::Dec;
             mode = if branch { Mode::Relative } else if js_parse_int(&op, 10) > 255.0 { Mode::Absolute } else { Mode::ZeroPage };
             display = op.clone();
-        } else if !branch && regex!(r"(?i)^[^()]+,[XY]$").is_match(&op) {
+        } else if !branch && indexed && regex!(r"(?i)^[^()]+,[XY]$").is_match(&op) {
             // any other expression indexed by X / Y ($1234+1,X, table+2*8,Y): absolute, resolved at compile time
             let index = op[op.len() - 1..].to_uppercase();
             raw = op[..op.rfind(',').unwrap()].trim().to_string();
@@ -764,52 +846,52 @@ fn size_token(raw: &str) -> String {
 
 /// The memory / system macros of `parseExpertText` (in the JS order).
 fn memory_macro(line: &str) -> Option<Kind> {
-    if let Some(c) = regex!(r#"(?i)^\.include\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.include\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
         let name = c[1].to_string();
         let file = if name.is_empty() || regex!(r"(?i)\.(vas|json|inc|asm|s)$").is_match(&name) { name } else { format!("{name}.vas") };
         return Some(Kind::Include { file, addr: c.get(2).map(|m| m.as_str().to_uppercase()).unwrap_or_default(), blocks: Vec::new(), path: String::new(), error: None });
     }
-    if let Some(c) = regex!(r#"(?i)^\.sid\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.sid\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
         let custom = c.get(2).map(|m| m.as_str().to_uppercase()).unwrap_or_default();
         return Some(Kind::Sid { file: c[1].to_string(), custom, load: 0, init: 0, play: 0, bytes: Vec::new(), error: None });
     }
-    if let Some(c) = regex!(r"(?i)^\.sid_player(?:\s+([^,]+?)(?:\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2}))?)?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.sid_player(?:\s+([^,]+?)(?:\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2}))?)?\s*$").captures(line) {
         let song = c.get(1).map(|m| m.as_str().trim().to_string()).unwrap_or_else(|| "0".into());
         let raster = format!("{:0>2}", c.get(2).map(|m| m.as_str().to_uppercase()).unwrap_or_else(|| "FA".into()));
         return Some(Kind::SidPlayer { song, raster });
     }
-    if let Some(c) = regex!(r#"(?i)^\.(koala|level|incbin)\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.(koala|level|incbin)\s+"([^"]*)"\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*$"#).captures(line) {
         let (koala, level) = (c[1].eq_ignore_ascii_case("koala"), c[1].eq_ignore_ascii_case("level"));
         let default = if koala { "6000" } else if level { "2000" } else { "C000" };
         let addr = format!("${}", c.get(3).map(|m| m.as_str().to_uppercase()).unwrap_or_else(|| default.into()));
         return Some(Kind::IncBin { file: c[2].to_string(), addr, koala, level, u64pal: false, upic: false, bytes: Vec::new(), error: None });
     }
-    if let Some(c) = regex!(r"(?i)^\.level_row\b\s*(.*)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.level_row\b\s*(.*)$").captures(line) {
         let raw = c[1].trim().to_string();
         return Some(Kind::LevelRow { syntax_ok: crate::level::level_row_parse(&raw).is_some(), raw });
     }
-    if let Some(c) = regex!(r#"(?i)^\.u64_palette\s+"([^"]*)"\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.u64_palette\s+"([^"]*)"\s*$"#).captures(line) {
         return Some(Kind::IncBin { file: c[1].to_string(), addr: String::new(), koala: false, level: false, u64pal: true, upic: false, bytes: Vec::new(), error: None });
     }
-    if let Some(c) = regex!(r"(?i)^\.u64_palette_color\b\s*(.*)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.u64_palette_color\b\s*(.*)$").captures(line) {
         return Some(Kind::U64PalColor { raw: c[1].trim().to_string() });
     }
-    if regex!(r"(?i)^\.u64_palette_reset\s*$").is_match(line) {
+    if rule!(r"(?i)^\.u64_palette_reset\s*$").is_match(line) {
         return Some(Kind::U64PalReset);
     }
-    if let Some(c) = regex!(r#"(?i)^\.upic_load\s+"([^"]*)"\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.upic_load\s+"([^"]*)"\s*$"#).captures(line) {
         return Some(Kind::IncBin { file: c[1].to_string(), addr: "$2000".into(), koala: false, level: false, u64pal: false, upic: true, bytes: Vec::new(), error: None });
     }
-    if let Some(c) = regex!(r"(?i)^\.upic_init\b\s*(.*)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.upic_init\b\s*(.*)$").captures(line) {
         return Some(Kind::UpicInit { raw: c[1].trim().to_string() });
     }
-    if regex!(r"(?i)^\.upic_palette\s*$").is_match(line) {
+    if rule!(r"(?i)^\.upic_palette\s*$").is_match(line) {
         return Some(Kind::UpicPalette);
     }
-    if regex!(r"(?i)^\.upic_show\s*$").is_match(line) {
+    if rule!(r"(?i)^\.upic_show\s*$").is_match(line) {
         return Some(Kind::UpicShow);
     }
-    if let Some(c) = regex!(r#"(?i)^\.loadfile\s+"([^"]*)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+|\$[0-9A-Fa-f]{1,4})\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*(?:,\s*([A-Za-z_][A-Za-z0-9_]*))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.loadfile\s+"([^"]*)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+|\$[0-9A-Fa-f]{1,4})\s*(?:,\s*\$([0-9A-Fa-f]{1,4}))?\s*(?:,\s*([A-Za-z_][A-Za-z0-9_]*))?\s*$"#).captures(line) {
         return Some(Kind::LoadFile {
             name: c[1].to_uppercase(),
             device: c[2].to_string(),
@@ -817,10 +899,10 @@ fn memory_macro(line: &str) -> Option<Kind> {
             error_label: c.get(4).map(|m| m.as_str().to_string()).unwrap_or_default(),
         });
     }
-    if let Some(c) = regex!(r"(?i)^\.?(?:delay|wait)\s+(?:frames\s*=\s*)?([A-Za-z_][A-Za-z0-9_]*|\$[0-9A-Fa-f]{1,4}|[0-9]+)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.?(?:delay|wait)\s+(?:frames\s*=\s*)?([A-Za-z_][A-Za-z0-9_]*|\$[0-9A-Fa-f]{1,4}|[0-9]+)\s*$").captures(line) {
         return Some(Kind::Delay { frames: c[1].trim().to_string() });
     }
-    if let Some(c) = regex!(r"(?i)^\.map_copy\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d+)(?:\s*,\s*(auto|\$?[0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.map_copy\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d+)(?:\s*,\s*(auto|\$?[0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
         let combined = c.get(4).is_some_and(|m| m.as_str().eq_ignore_ascii_case("auto"));
         let color_src = match c.get(4) {
             Some(m) if !combined => m.as_str().trim_start_matches('$').to_uppercase(),
@@ -835,11 +917,11 @@ fn memory_macro(line: &str) -> Option<Kind> {
             color_dst: c.get(5).map(|m| m.as_str().to_uppercase()).unwrap_or_else(|| "D800".into()),
         });
     }
-    if let Some(c) = regex!(r"(?i)^\.map_copy16x16\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4}))?)?)?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.map_copy16x16\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4})(?:\s*,\s*\$?([0-9A-Fa-f]{1,4}))?)?)?\s*$").captures(line) {
         let up = |i: usize, d: &str| c.get(i).map(|m| m.as_str().to_uppercase()).unwrap_or_else(|| d.to_string());
         return Some(Kind::MapCopy16 { src: c[1].to_uppercase(), col: c[2].to_string(), row: c[3].to_string(), screen: up(4, "0400"), color_src: up(5, ""), color_dst: up(6, "D800") });
     }
-    if let Some(c) = regex!(r"(?i)^\.(reu_stash|reu_fetch|reu_swap)\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*,\s*([0-7])\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.(reu_stash|reu_fetch|reu_swap)\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*,\s*([0-7])\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*$").captures(line) {
         let cmd = match c[1].to_lowercase().as_str() {
             "reu_stash" => 0x90,
             "reu_fetch" => 0x91,
@@ -848,14 +930,14 @@ fn memory_macro(line: &str) -> Option<Kind> {
         let pad = |i: usize| format!("{:0>4}", c[i].to_uppercase());
         return Some(Kind::Reu { cmd, c64: pad(2), reu: pad(3), bank: c[4].to_string(), len: pad(5) });
     }
-    if let Some(c) = regex!(r"(?i)^\.memcpy\s+src\s*=\s*([^,]+)\s*,\s*dst\s*=\s*([^,]+)\s*,\s*size\s*=\s*([^,]+)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.memcpy\s+src\s*=\s*([^,]+)\s*,\s*dst\s*=\s*([^,]+)\s*,\s*size\s*=\s*([^,]+)\s*$").captures(line) {
         return Some(Kind::MemCpy { src: address_token(&c[1]), dst: address_token(&c[2]), size: size_token(&c[3]) });
     }
-    if let Some(c) = regex!(r"(?i)^\.memset\s+(?:addr|dst)\s*=\s*([^,]+)\s*,\s*value\s*=\s*([^,]+)\s*,\s*size\s*=\s*([^,]+)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.memset\s+(?:addr|dst)\s*=\s*([^,]+)\s*,\s*value\s*=\s*([^,]+)\s*,\s*size\s*=\s*([^,]+)\s*$").captures(line) {
         let v = c[2].trim();
         return Some(Kind::MemSet { dst: address_token(&c[1]), value: size_token(v.strip_prefix('#').unwrap_or(v)), size: size_token(&c[3]) });
     }
-    if let Some(c) = regex!(r"(?i)^\.irq_setup\s+handler\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*raster\s*=\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.irq_setup\s+handler\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*raster\s*=\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
         return Some(Kind::IrqSetup { handler: c[1].to_string(), raster: format!("{:0>2}", c[2].to_uppercase()) });
     }
     None
@@ -874,33 +956,33 @@ fn runtime_base(val: &str) -> Base {
 
 /// The sprite / input macros of `parseExpertText` (in the JS order).
 fn sprite_macro(line: &str) -> Option<Kind> {
-    if let Some(c) = regex!(r"(?i)^\.box_hit\s+\$?([0-9A-Fa-f]{1,2})\s*,\s*\$?([0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.box_hit\s+\$?([0-9A-Fa-f]{1,2})\s*,\s*\$?([0-9A-Fa-f]{1,2})\s*$").captures(line) {
         return Some(Kind::BoxHit { b1: format!("${:0>2}", c[1].to_uppercase()), b2: format!("${:0>2}", c[2].to_uppercase()) });
     }
-    if let Some(c) = regex!(r"(?i)^\.sprite_init\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d{1,2})\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})(?:\s*,\s*(multicolor|mc|mono|off|on|true|false|1|0))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.sprite_init\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d{1,2})\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})(?:\s*,\s*(multicolor|mc|mono|off|on|true|false|1|0))?\s*$").captures(line) {
         let mc = c.get(4).is_some_and(|m| !regex!(r"(?i)^(mono|off|false|0)$").is_match(m.as_str()));
         return Some(Kind::SpriteInit { num: c[1].to_string(), color: c[2].to_string(), page: format!("{:0>2}", c[3].to_uppercase()), mc });
     }
-    if let Some(c) = regex!(r"(?i)^\.sprite_pos\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.sprite_pos\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*$").captures(line) {
         return Some(Kind::SpritePos { num: c[1].to_string(), x: c[2].to_string(), y: c[3].to_string() });
     }
-    if let Some(c) = regex!(r"(?i)^\.joystick\s+([123]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.joystick\s+([123]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d)\s*$").captures(line) {
         return Some(Kind::Joystick { port: c[1].to_string(), sprite: c[2].to_string(), vx: String::new(), vy: String::new(), fire: String::new() });
     }
-    if let Some(c) = regex!(r"(?i)^\.joystick\s+([123]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*(?:,\s*([^,]+?)\s*)?$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.joystick\s+([123]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*(?:,\s*([^,]+?)\s*)?$").captures(line) {
         let fire = c.get(4).map(|m| m.as_str().to_string()).unwrap_or_default();
         return Some(Kind::Joystick { port: c[1].to_string(), sprite: "0".into(), vx: c[2].to_string(), vy: c[3].to_string(), fire });
     }
-    if let Some(c) = regex!(r"(?i)^\.mouse\s+([12]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.mouse\s+([12]|[A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
         return Some(Kind::Mouse { port: c[1].to_string(), num: c[2].to_string(), zpx: c[3].to_uppercase(), zpy: c[4].to_uppercase() });
     }
-    if let Some(c) = regex!(r"(?i)^\.sprite_col\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(sprite|background)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.sprite_col\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(sprite|background)\s*$").captures(line) {
         return Some(Kind::SpriteCol { num: c[1].to_string(), bg: c[2].eq_ignore_ascii_case("background") });
     }
-    if let Some(c) = regex!(r"(?i)^\.sprite_anim\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,4})\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.sprite_anim\s+([A-Za-z_][A-Za-z0-9_]*|\d)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,4})\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
         return Some(Kind::SpriteAnim { num: c[1].to_string(), list: c[2].to_uppercase(), count: c[3].to_string(), zp: c[4].to_uppercase() });
     }
-    if let Some(c) = regex!(r"(?i)^\.score_bcd\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*([246])\s*,\s*(\d+)\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.score_bcd\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*([246])\s*,\s*(\d+)\s*,\s*\$?([0-9A-Fa-f]{1,4})\s*$").captures(line) {
         return Some(Kind::ScoreBcd { addr: c[1].to_uppercase(), digits: c[2].parse().unwrap(), points: c[3].to_string(), screen: c[4].to_uppercase() });
     }
     None
@@ -918,19 +1000,19 @@ fn data_macro(line: &str) -> Option<Kind> {
         label: label.map(|m| m.as_str().to_string()).unwrap_or_default(),
     };
     let text_re = |kw: &str| format!(r#"(?i)^\.{kw}\s+(?:\$([0-9A-Fa-f]{{1,4}})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*"([^"]*)"(?:\s*,\s*([0-9A-Fa-f]{{1,2}}))?(?:\s*,\s*(lower))?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$"#);
-    if let Some(c) = regex!(&text_re("string")).captures(line) {
+    if let Some(c) = captures_if!(line.starts_with('.') && starts_with_name(&line[1..], "string"), &text_re("string"), line) {
         return Some(mem(MemOp::String, mem_address(c.get(1), c.get(2)), &c[3], c.get(4), c.get(5).is_some(), false, c.get(6)));
     }
-    if let Some(c) = regex!(&text_re("rawtext")).captures(line) {
+    if let Some(c) = captures_if!(line.starts_with('.') && starts_with_name(&line[1..], "rawtext"), &text_re("rawtext"), line) {
         return Some(mem(MemOp::RawText, mem_address(c.get(1), c.get(2)), &c[3], c.get(4), c.get(5).is_some(), false, c.get(6)));
     }
-    if let Some(c) = regex!(r"(?i)^\.data\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+?)\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.data\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+?)\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$").captures(line) {
         return Some(mem(MemOp::Data, mem_address(c.get(1), c.get(2)), c[3].trim(), None, false, false, c.get(4)));
     }
-    if let Some(c) = regex!(r"(?i)^\.rawbytes\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+?)\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.rawbytes\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+?)\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$").captures(line) {
         return Some(mem(MemOp::RawBytes, mem_address(c.get(1), c.get(2)), c[3].trim(), None, false, false, c.get(4)));
     }
-    if let Some(c) = regex!(r#"(?i)^\.petscii\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*"([^"]*)"(?:\s*,\s*(lower))?(?:\s*,\s*(null))?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.petscii\s+(?:\$([0-9A-Fa-f]{1,4})|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*"([^"]*)"(?:\s*,\s*(lower))?(?:\s*,\s*(null))?\s*(?::([A-Za-z_][A-Za-z0-9_]*))?\s*$"#).captures(line) {
         // the PETSCII address has no `$`
         let addr = match c.get(1) {
             Some(h) => format!("{:0>4}", h.as_str().to_uppercase()),
@@ -938,10 +1020,10 @@ fn data_macro(line: &str) -> Option<Kind> {
         };
         return Some(mem(MemOp::Petscii, addr, &c[3], None, c.get(4).is_some(), c.get(5).is_some(), c.get(6)));
     }
-    if let Some(c) = regex!(r"(?i)^\.chardef\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d{1,3})\s*,\s*(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.chardef\s+\$?([0-9A-Fa-f]{1,4})\s*,\s*(\d{1,3})\s*,\s*(.+)$").captures(line) {
         return Some(Kind::CharDef { base: format!("${:0>4}", c[1].to_uppercase()), index: c[2].to_string(), raw: c[3].trim().to_string() });
     }
-    if let Some(c) = regex!(r"(?i)^\.table\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\$([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.table\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\$([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
         return Some(Kind::Table { name: c[1].to_string(), addr: c.get(2).map(|m| format!("{:0>4}", m.as_str().to_uppercase())).unwrap_or_default() });
     }
     None
@@ -949,30 +1031,30 @@ fn data_macro(line: &str) -> Option<Kind> {
 
 /// The fixed-code macros of `parseExpertText` (their regexes, in the JS order).
 fn simple_macro(line: &str) -> Option<Kind> {
-    if let Some(c) = regex!(r"(?i)^\.charset\s+(lower|upper)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.charset\s+(lower|upper)\s*$").captures(line) {
         let (op, mask) = if c[1].eq_ignore_ascii_case("lower") { (0x09, 0x02) } else { (0x29, 0xFD) };
         return Some(Kind::Fixed { bytes: vec![0xAD, 0x18, 0xD0, op, mask, 0x8D, 0x18, 0xD0] });
     }
-    if let Some(c) = regex!(r"(?i)^\.exodecrunch(?:\s+depacker\s*=\s*\$?([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.exodecrunch(?:\s+depacker\s*=\s*\$?([0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
         return Some(Kind::ExoDecrunch { depacker: c.get(1).map(|m| m.as_str().to_uppercase()).unwrap_or_else(|| "B000".into()) });
     }
-    if let Some(c) = regex!(r"(?i)^\.wait_raster\s+(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.wait_raster\s+(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
         return Some(Kind::WaitRaster { line: format!("{:0>2}", c[1].to_uppercase()) });
     }
-    if let Some(c) = regex!(r"(?i)^\.turbo_set\s+([A-Za-z_][A-Za-z0-9_]*|\d{1,2})\s*,\s*([A-Za-z_][A-Za-z0-9_]*|[01])\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.turbo_set\s+([A-Za-z_][A-Za-z0-9_]*|\d{1,2})\s*,\s*([A-Za-z_][A-Za-z0-9_]*|[01])\s*$").captures(line) {
         return Some(Kind::TurboSet { speed: c[1].to_string(), badline: c[2].to_string() });
     }
-    if regex!(r"(?i)^\.supercpu_detect\s*$").is_match(line) {
+    if rule!(r"(?i)^\.supercpu_detect\s*$").is_match(line) {
         return Some(Kind::Fixed { bytes: vec![0xAD, 0xB8, 0xD0, 0xC9, 0xFF] });
     }
-    if regex!(r"(?i)^\.turbo_check\s*$").is_match(line) {
+    if rule!(r"(?i)^\.turbo_check\s*$").is_match(line) {
         return Some(Kind::Fixed { bytes: TURBO_CHECK.to_vec() });
     }
-    if let Some(c) = regex!(r"(?i)^\.turbo_enable\s+(on|off)\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.turbo_enable\s+(on|off)\s*$").captures(line) {
         let lo = if c[1].eq_ignore_ascii_case("on") { 0x7A } else { 0x7B };
         return Some(Kind::Fixed { bytes: vec![0xA9, 0x00, 0x8D, lo, 0xD0] });
     }
-    if regex!(r"(?i)^\.reu_check\s*$").is_match(line) {
+    if rule!(r"(?i)^\.reu_check\s*$").is_match(line) {
         // two $DF04 probes: present → Z=0, missing / open bus → Z=1
         return Some(Kind::Fixed {
             bytes: vec![
@@ -981,27 +1063,27 @@ fn simple_macro(line: &str) -> Option<Kind> {
             ],
         });
     }
-    if let Some(c) = regex!(r#"(?i)^\.print\s+"([^"]*)"(?:\s*,\s*(lower))?\s*$"#).captures(line) {
+    if let Some(c) = rule!(r#"(?i)^\.print\s+"([^"]*)"(?:\s*,\s*(lower))?\s*$"#).captures(line) {
         return Some(Kind::Print { raw: c[1].to_string(), lower: c.get(2).is_some() });
     }
-    if let Some(c) = regex!(r"(?i)^\.print_char\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.print_char\s+(.+)$").captures(line) {
         return Some(Kind::PrintChar { raw: c[1].trim().to_string() });
     }
-    if let Some(c) = regex!(r"(?i)^\.print_hex\s+([AXY])\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.print_hex\s+([AXY])\s*$").captures(line) {
         return Some(Kind::PrintHex { reg: c[1].to_uppercase().chars().next().unwrap() });
     }
-    if regex!(r"(?i)^\.clear_screen\s*$").is_match(line) {
+    if rule!(r"(?i)^\.clear_screen\s*$").is_match(line) {
         return Some(Kind::Fixed { bytes: vec![0xA9, 0x93, 0x20, 0xD2, 0xFF] });
     }
-    if regex!(r"(?i)^\.wait_key\s*$").is_match(line) {
+    if rule!(r"(?i)^\.wait_key\s*$").is_match(line) {
         return Some(Kind::Fixed { bytes: vec![0x20, 0xE4, 0xFF, 0xC9, 0x00, 0xF0, 0xF9] });
     }
-    if let Some(c) = regex!(r"(?i)^\.(set_border|set_bg)\s+(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.(set_border|set_bg)\s+(?:#?\$)?([A-Za-z_][A-Za-z0-9_]*|[0-9A-Fa-f]{1,2})\s*$").captures(line) {
         let raw = c[2].trim();
         let value = if is_ident(raw) { raw.to_string() } else { format!("{:0>2}", raw.to_uppercase()) };
         return Some(Kind::SetColor { border: c[1].eq_ignore_ascii_case("set_border"), raw: value.clone(), value });
     }
-    if let Some(c) = regex!(r"(?i)^\.rand(?:\s+([A-Za-z_][A-Za-z0-9_]*|\$[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.rand(?:\s+([A-Za-z_][A-Za-z0-9_]*|\$[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{1,4}))?\s*$").captures(line) {
         return Some(Kind::Rand { seed: c.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "$FB".into()) });
     }
     None
@@ -1046,20 +1128,20 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, if comment.is_empty() { Kind::Blank } else { Kind::Comment { text: comment.to_string(), error: None } });
             continue;
         }
-        if let Some(c) = regex!(r#"^\*\s*=\s*(?:\$([0-9A-Fa-f]{1,4})|(\d{1,5}))(?:\s+"[^"]*")?\s*$"#).captures(line) {
+        if let Some(c) = captures_if!(line.starts_with('*'), r#"^\*\s*=\s*(?:\$([0-9A-Fa-f]{1,4})|(\d{1,5}))(?:\s+"[^"]*")?\s*$"#, line) {
             push(&mut blocks, Kind::Org { address: org_address(c.get(1).map(|m| m.as_str()), c.get(2).map(|m| m.as_str())) });
             continue;
         }
-        if let Some(c) = regex!(r#"(?i)^\.pc\s*=\s*(?:\$([0-9A-Fa-f]{1,4})|(\d{1,5}))(?:\s+"[^"]*")?\s*$"#).captures(line) {
+        if let Some(c) = rule!(r#"(?i)^\.pc\s*=\s*(?:\$([0-9A-Fa-f]{1,4})|(\d{1,5}))(?:\s+"[^"]*")?\s*$"#).captures(line) {
             push(&mut blocks, Kind::Org { address: org_address(c.get(1).map(|m| m.as_str()), c.get(2).map(|m| m.as_str())) });
             continue;
         }
-        if let Some(c) = regex!(r#"(?i)^\.text\s+([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*"([^"]*)"(?:\s*,\s*(lower|[0-9A-Fa-f]{1,2}))?\s*$"#).captures(line) {
+        if let Some(c) = rule!(r#"(?i)^\.text\s+([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*,\s*"([^"]*)"(?:\s*,\s*(lower|[0-9A-Fa-f]{1,2}))?\s*$"#).captures(line) {
             let lower = c.get(4).is_some_and(|m| m.as_str().eq_ignore_ascii_case("lower"));
             push(&mut blocks, Kind::Text { x: c[1].to_string(), y: c[2].to_string(), raw: c[3].to_string(), lower });
             continue;
         }
-        if let Some(c) = regex!(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\{$").captures(line) {
+        if let Some(c) = captures_if!(line.ends_with('{'), r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\{$", line) {
             braces.push("scope");
             push(&mut blocks, Kind::Label { name: c[1].to_string(), offset: 0, kick_scope: true });
             continue;
@@ -1069,12 +1151,12 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::KickScopeEnd);
             continue;
         }
-        if let Some(c) = regex!(r#"(?i)^\.encoding\s+"([A-Za-z_]+)"\s*$"#).captures(line) {
+        if let Some(c) = rule!(r#"(?i)^\.encoding\s+"([A-Za-z_]+)"\s*$"#).captures(line) {
             encoding = c[1].to_lowercase();
             push(&mut blocks, Kind::Comment { text: line.to_string(), error: None });
             continue;
         }
-        if let Some(c) = regex!(r#"(?i)^\.text\s+((?:@"(?:[^"\\]|\\.)*"|"[^"]*"|\$[0-9A-Fa-f]{1,2}|\d{1,3})(?:\s*[,+]\s*(?:@"(?:[^"\\]|\\.)*"|"[^"]*"|\$[0-9A-Fa-f]{1,2}|\d{1,3}))*)\s*$"#).captures(line) {
+        if let Some(c) = rule!(r#"(?i)^\.text\s+((?:@"(?:[^"\\]|\\.)*"|"[^"]*"|\$[0-9A-Fa-f]{1,2}|\d{1,3})(?:\s*[,+]\s*(?:@"(?:[^"\\]|\\.)*"|"[^"]*"|\$[0-9A-Fa-f]{1,2}|\d{1,3}))*)\s*$"#).captures(line) {
             let bytes = kick_text_bytes(&c[1], &encoding);
             let list: Vec<String> = bytes.iter().map(|b| format!("${:02X}", b.unwrap_or(0))).collect();
             let mut kind = make_byte(&list.join(","));
@@ -1084,7 +1166,7 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, kind);
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.(loop|for)\s+([XY])\s*,\s*(\$?[0-9A-Fa-f]+|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.(loop|for)\s+([XY])\s*,\s*(\$?[0-9A-Fa-f]+|\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
             let reg = c[2].to_uppercase().chars().next().unwrap();
             let raw = &c[3];
             let count = match raw.strip_prefix('$') {
@@ -1095,7 +1177,7 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, if c[1].eq_ignore_ascii_case("loop") { Kind::Loop { reg, count, label } } else { Kind::For { reg, count, label } });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.next\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.next\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
             let label = c[1].to_string();
             let reg = blocks.iter().rev().find_map(|b| match &b.kind {
                 Kind::Loop { reg, label: l, .. } if *l == label => Some(*reg),
@@ -1104,7 +1186,7 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::Next { label, reg: reg.unwrap_or('X') });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.endf\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.endf\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").captures(line) {
             let label = c[1].to_string();
             let found = blocks.iter().rev().find_map(|b| match &b.kind {
                 Kind::For { reg, count, label: l } if *l == label => Some((*reg, count.clone())),
@@ -1114,7 +1196,7 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::Endf { label, reg, count });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.(push|pull)\s+([AXYaxy](?:\s*,?\s*[AXYaxy])*)\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.(push|pull)\s+([AXYaxy](?:\s*,?\s*[AXYaxy])*)\s*$").captures(line) {
             let regs: String = c[2].chars().filter(|ch| !ch.is_whitespace() && *ch != ',').collect::<String>().to_uppercase();
             push(&mut blocks, if c[1].eq_ignore_ascii_case("push") { Kind::Push { regs } } else { Kind::Pull { regs } });
             continue;
@@ -1127,7 +1209,7 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::Unsupported { what: what.into() });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.label\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\*\s*(?:([+-])\s*(\$[0-9A-Fa-f]{1,4}|\d{1,5}))?\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.label\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\*\s*(?:([+-])\s*(\$[0-9A-Fa-f]{1,4}|\d{1,5}))?\s*$").captures(line) {
             let n = c.get(3).map(|m| {
                 let s = m.as_str();
                 if let Some(h) = s.strip_prefix('$') { js_parse_int(h, 16) } else { js_parse_int(s, 10) }
@@ -1140,20 +1222,20 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::Label { name: c[1].to_string(), offset, kick_scope: false });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.(?:const|label)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.(?:const|label)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\s*$").captures(line) {
             push(&mut blocks, make_const(&c[1], c[2].trim()));
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.var\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+|\$[0-9A-Fa-f]+))?\s*$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.var\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*([A-Za-z_][A-Za-z0-9_]*|\d+|\$[0-9A-Fa-f]+))?\s*$").captures(line) {
             let size = c.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_else(|| "1".into());
             push(&mut blocks, Kind::Var { name: c[1].to_string(), size });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.define\s+(.+)$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.define\s+(.+)$").captures(line) {
             push(&mut blocks, Kind::Define { symbols: c[1].trim().to_string() });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.(while|until|if)(?:_([axy])|\s+([AXY]))\s+(==|=|!=|<=|>=|<|>)\s+(.+)$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.(while|until|if)(?:_([axy])|\s+([AXY]))\s+(==|=|!=|<=|>=|<|>)\s+(.+)$").captures(line) {
             let reg = c.get(2).or(c.get(3)).unwrap().as_str().to_uppercase().chars().next().unwrap();
             let op = if &c[4] == "=" { "==".to_string() } else { c[4].to_string() };
             let raw = c[5].trim().to_string();
@@ -1175,26 +1257,26 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, kind);
             continue;
         }
-        if regex!(r"(?i)^\.endw\s*$").is_match(line) {
+        if rule!(r"(?i)^\.endw\s*$").is_match(line) {
             // without a WHILE: no block at all
             if let Some((start, end)) = rt_while.pop() {
                 push(&mut blocks, Kind::RtEndw { start, end });
             }
             continue;
         }
-        if regex!(r"(?i)^\.repeat\s*$").is_match(line) {
+        if rule!(r"(?i)^\.repeat\s*$").is_match(line) {
             rt_count += 1;
             let start = format!("_repeat_start_{rt_count}");
             rt_repeat.push(start.clone());
             push(&mut blocks, Kind::RtRepeat { start });
             continue;
         }
-        if let Some(c) = regex!(r"(?i)^\.if\s+(.+)$").captures(line) {
+        if let Some(c) = rule!(r"(?i)^\.if\s+(.+)$").captures(line) {
             push(&mut blocks, Kind::If { condition: c[1].trim().to_string() });
             continue;
         }
         // inside a runtime `.if` the `.else` / `.endif` are runtime ones
-        if regex!(r"(?i)^\.else\s*$").is_match(line) {
+        if rule!(r"(?i)^\.else\s*$").is_match(line) {
             match rt_if.last_mut() {
                 Some(top) => {
                     top.2 = true;
@@ -1205,25 +1287,25 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             }
             continue;
         }
-        if regex!(r"(?i)^\.endif\s*$").is_match(line) {
+        if rule!(r"(?i)^\.endif\s*$").is_match(line) {
             match rt_if.pop() {
                 Some((else_label, end_label, has_else)) => push(&mut blocks, Kind::RtEndIf { else_label, end_label, has_else }),
                 None => push(&mut blocks, Kind::EndIf),
             }
             continue;
         }
-        if regex!(r"(?i)^\.region\s+(.+)$").is_match(line) {
+        if rule!(r"(?i)^\.region\s+(.+)$").is_match(line) {
             push(&mut blocks, Kind::Region);
             continue;
         }
-        if regex!(r"(?i)^\.endregion(?:\s+.+)?$").is_match(line) {
+        if rule!(r"(?i)^\.endregion(?:\s+.+)?$").is_match(line) {
             push(&mut blocks, Kind::EndRegion);
             continue;
         }
         // `.macro name(p1, p2)`, `.macro name p1, p2` or Kick `.macro name(p) {`
         let trimmed_end = line.trim_end();
         let macro_line = if trimmed_end.ends_with('{') { trimmed_end[..trimmed_end.len() - 1].trim_end() } else { line };
-        if let Some(c) = regex!(r"(?i)^\.macro\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s*(.*?))?\s*$").captures(macro_line) {
+        if let Some(c) = rule!(r"(?i)^\.macro\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s*(.*?))?\s*$").captures(macro_line) {
             if macro_line != line {
                 braces.push("macro");
             }
@@ -1231,32 +1313,32 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
             push(&mut blocks, Kind::MacroDefStart { name: c[1].to_string(), params });
             continue;
         }
-        if regex!(r"(?i)^(?:\.endm|\})\s*$").is_match(line) {
+        if line.starts_with(['.', '}']) && regex!(r"(?i)^(?:\.endm|\})\s*$").is_match(line) {
             if braces.last() == Some(&"macro") {
                 braces.pop();
             }
             push(&mut blocks, Kind::MacroDefEnd);
             continue;
         }
-        if regex!(r"(?i)^\.end\s*$").is_match(line) {
+        if rule!(r"(?i)^\.end\s*$").is_match(line) {
             push(&mut blocks, Kind::EndMacro);
             continue;
         }
         // `:name(args)`, `.invoke name(args)` / `.call`, or a bare `name(args)` (not `JMP ($0408)`)
-        let kick = regex!(r"(?i)^\.?:\s*([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s+(.*?))?\s*$").captures(line);
-        let dot = regex!(r"(?i)^\.(?:invoke|call)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s+(.*?))?\s*$").captures(line);
-        let bare = regex!(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*$").captures(line).filter(|c| !is_mnemonic(&c[1]));
+        let kick = rule!(r"(?i)^\.?:\s*([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s+(.*?))?\s*$").captures(line);
+        let dot = rule!(r"(?i)^\.(?:invoke|call)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\)|\s+(.*?))?\s*$").captures(line);
+        let bare = captures_if!(line.ends_with(')'), r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*$", line).filter(|c| !is_mnemonic(&c[1]));
         if let Some(c) = kick.or(dot).or(bare) {
             let args = c.get(2).or(c.get(3)).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
             push(&mut blocks, Kind::Invoke { name: c[1].to_string(), args });
             continue;
         }
-        if let Some(c) = regex!(r"^!([A-Za-z_][A-Za-z0-9_]*)").captures(line) {
+        if let Some(c) = captures_if!(line.starts_with('!'), r"^!([A-Za-z_][A-Za-z0-9_]*)", line) {
             push(&mut blocks, Kind::Comment { text: line.to_string(), error: Some(Msg::keyed("vmaAcmeDirective", format!("!{} is an ACME directive", &c[1])).p("directive", format!("!{}", &c[1]))) });
             continue;
         }
         let delegated = parse_asm_line(line, comment, n);
-        let unknown_dir = regex!(r"^\.([A-Za-z_][A-Za-z0-9_]*)").captures(line);
+        let unknown_dir = captures_if!(line.starts_with('.'), r"^\.([A-Za-z_][A-Za-z0-9_]*)", line);
         if let Some(d) = unknown_dir {
             if delegated.len() == 1 && matches!(delegated[0].kind, Kind::Comment { .. }) {
                 push(&mut blocks, Kind::Comment { text: line.to_string(), error: Some(Msg::keyed("unknownDirective", format!("Unknown directive: .{}", &d[1])).p("directive", format!(".{}", &d[1]))) });
@@ -1276,22 +1358,23 @@ pub fn parse_expert_text(text: &str) -> Vec<Block> {
 /// One code line through the `parseAsmText` rules (the comment is already split off).
 fn parse_asm_line(line: &str, comment: &str, n: usize) -> Vec<Block> {
     let b = |kind: Kind| Block { kind, line: n, included: false, file_line: None, text: None };
-    if let Some(c) = regex!(&format!(r"(?i)^({LABEL_NAME}):\s*\.word\s+(.+)$")).captures(line) {
+    let labelled = line.contains(':');
+    if let Some(c) = captures_if!(labelled && line.contains('.'), &format!(r"(?i)^({LABEL_NAME}):\s*\.word\s+(.+)$"), line) {
         return vec![b(make_label(&c[1])), b(make_word(c[2].trim()))];
     }
-    if let Some(c) = regex!(&format!(r"(?i)^({LABEL_NAME}):\s*\.fill\s+(.+)$")).captures(line) {
+    if let Some(c) = captures_if!(labelled && line.contains('.'), &format!(r"(?i)^({LABEL_NAME}):\s*\.fill\s+(.+)$"), line) {
         return vec![b(make_label(&c[1])), b(make_fill(c[2].trim()))];
     }
-    if let Some(c) = regex!(r"(?i)^\.word\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.word\s+(.+)$").captures(line) {
         return vec![b(make_word(c[1].trim()))];
     }
-    if let Some(c) = regex!(r"(?i)^\.fill\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.fill\s+(.+)$").captures(line) {
         return vec![b(make_fill(c[1].trim()))];
     }
-    if let Some(c) = regex!(r"(?i)^\.align\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.align\s+(.+)$").captures(line) {
         return vec![b(make_align(c[1].trim()))];
     }
-    if let Some(c) = regex!(r"(?i)^\.assert\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.assert\s+(.+)$").captures(line) {
         let mut expr = c[1].trim().to_string();
         let mut message = String::new();
         if let Some(m) = regex!(r#"^(.*?)\s*,\s*"([^"]*)"\s*$"#).captures(&expr.clone()) {
@@ -1300,28 +1383,28 @@ fn parse_asm_line(line: &str, comment: &str, n: usize) -> Vec<Block> {
         }
         return vec![b(Kind::Assert { expr, message })];
     }
-    if let Some(c) = regex!(r"(?i)^([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\.equ\b)\s*(\$[0-9A-Fa-f]+|0x[0-9A-Fa-f]+|%[01]+|\d+)\s*$").captures(line) {
+    if let Some(c) = captures_if!(line.contains(['=', '.']), r"(?i)^([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\.equ\b)\s*(\$[0-9A-Fa-f]+|0x[0-9A-Fa-f]+|%[01]+|\d+)\s*$", line) {
         return vec![b(make_const(&c[1], &c[2]))];
     }
-    if let Some(c) = regex!(&format!(r"(?i)^({LABEL_NAME}):\s*\.byte\s+(.+)$")).captures(line) {
+    if let Some(c) = captures_if!(labelled && line.contains('.'), &format!(r"(?i)^({LABEL_NAME}):\s*\.byte\s+(.+)$"), line) {
         return vec![b(make_label(&c[1])), b(make_byte(c[2].trim()))];
     }
-    if let Some(c) = regex!(&format!(r"^({LABEL_NAME}):\s*([A-Za-z]{{2,4}})\s*(.*)\s*$")).captures(line) {
+    if let Some(c) = captures_if!(labelled, &format!(r"^({LABEL_NAME}):\s*([A-Za-z]{{2,4}})\s*(.*)\s*$"), line) {
         return vec![b(make_label(&c[1])), b(make_instruction(&c[2].to_uppercase(), c[3].trim()))];
     }
-    if let Some(c) = regex!(r"(?i)^\.byte\s+(.+)$").captures(line) {
+    if let Some(c) = rule!(r"(?i)^\.byte\s+(.+)$").captures(line) {
         return vec![b(make_byte(c[1].trim()))];
     }
-    if let Some(c) = regex!(&format!(r"^({LABEL_NAME}):\s*$")).captures(line) {
+    if let Some(c) = captures_if!(labelled, &format!(r"^({LABEL_NAME}):\s*$"), line) {
         return vec![b(make_label(&c[1]))];
     }
     if line == "-" || line == "+" {
         return vec![b(Kind::AnonLabel)];
     }
-    if let Some(c) = regex!(r"^([-+])\s+([A-Za-z]{2,4})\s*(.*)\s*$").captures(line) {
+    if let Some(c) = captures_if!(line.starts_with(['-', '+']), r"^([-+])\s+([A-Za-z]{2,4})\s*(.*)\s*$", line) {
         return vec![b(Kind::AnonLabel), b(make_instruction(&c[2].to_uppercase(), c[3].trim()))];
     }
-    if let Some(c) = regex!(r"^(\.[A-Za-z][A-Za-z0-9_]*)\s*$").captures(line) {
+    if let Some(c) = captures_if!(line.starts_with('.'), r"^(\.[A-Za-z][A-Za-z0-9_]*)\s*$", line) {
         return vec![b(make_label(&c[1]))];
     }
     if let Some(c) = regex!(r"^([A-Za-z]{2,4})\s*(.*)\s*$").captures(line) {
@@ -1340,6 +1423,44 @@ mod tests {
             Kind::Instr { mode, raw, base, .. } => (*mode, raw.clone(), *base),
             k => panic!("{line}: {k:?}"),
         }
+    }
+
+    /// Every `rule!` of this file against lines that nearly or fully match: what `may_match` turns
+    /// down, the regex does not match either.
+    #[test]
+    fn rules_are_not_skipped_when_they_match() {
+        let find = Regex::new(r##"rule!\((?:r"([^"\n]*)"|r#"(.*?)"#)\)"##).unwrap();
+        let patterns: Vec<String> = find.captures_iter(include_str!("parse.rs")).map(|c| c.get(1).or(c.get(2)).unwrap().as_str().to_string()).filter(|p| p.starts_with("(?i)^")).collect();
+        assert!(patterns.len() > 75, "{}", patterns.len());
+        let names = Regex::new(r"[a-z][a-z0-9_]+").unwrap();
+        let mut words: Vec<&str> = patterns.iter().flat_map(|p| names.find_iter(p).map(|m| m.as_str())).collect();
+        words.extend(["a", "z", "zp", "x"]);
+        words.sort();
+        words.dedup();
+        let tails = ["", " a", " A", " on", " X, 3, a", " $10", " 1, 2", " a = 1", " \"a\"", " a, \"b\"", " 1, 2, \"a\"", " x == #1", "_x == #1", "(1)", " $10, $20, 3", ": a"];
+        let mut matched = 0;
+        let rules: Vec<(&String, Regex)> = patterns.iter().map(|p| (p, Regex::new(p).unwrap())).collect();
+        for w in &words {
+            for name in [w.to_string(), w.to_uppercase(), w.replace('s', "ſ"), w[..w.len() - 1].to_string()] {
+                for tail in tails {
+                    for dot in [".", "", ":", ".:"] {
+                        let line = format!("{dot}{name}{tail}");
+                        for (p, re) in &rules {
+                            if !may_match(p, &line) {
+                                assert!(!re.is_match(&line), "{p} matches {line}");
+                            } else if re.is_match(&line) {
+                                matched += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matched > 200, "{matched}");
+        // and it does turn lines down
+        assert!(!may_match(r"(?i)^\.sid\s+", "lda #1"));
+        assert!(!may_match(r"(?i)^\.(?:const|label)\s+", ".byte 1"));
+        assert!(!may_match(r"(?i)^\.?(?:delay|wait)\s+", "nop"));
     }
 
     #[test]
@@ -1364,6 +1485,16 @@ mod tests {
         assert_eq!(detect_list_base("$a9, $00"), (Base::Hex, "A9,00".into()));
         assert_eq!(detect_list_base("'A', 'z'"), (Base::Hex, "41,7A".into()));
         assert_eq!(detect_list_base("<label, >label"), (Base::Dec, "<label,>label".into()));
+    }
+
+    #[test]
+    fn lists_with_characters_outside_ascii() {
+        assert_eq!(detect_list_base("$01,$éf"), (Base::Dec, "$01,$éf".to_string()));
+        assert_eq!(detect_list_base("aé,1").0, Base::Dec);
+        // no name in it: taken as numbers, the bad one is reported when it is compiled
+        for list in ["1é", "é", "$é", "%é", "1,é1"] {
+            assert_eq!(detect_list_base(list).0, Base::Hex, "{list}");
+        }
     }
 
     #[test]
