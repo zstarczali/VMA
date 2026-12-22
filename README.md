@@ -27,7 +27,13 @@
 </p>
 <!-- badges:end -->
 
-Version 2.8.0.
+Version 2.8.1.
+
+2.8.1: a faster compiler, the same bytes. A small program builds in about half the time (the parser prepares only the
+rules a source uses); thousands of macro calls, `.const`s built on each other or a long `.fill` with an expression
+build 5–10 times faster, and `--analyze` (the app's live views) lays a program out from one parse and one macro
+expansion instead of repeating them. Fixed: a character outside ASCII in a number of a `.byte` / `.word` list
+(`$1é`) could crash the compiler.
 
 2.8.0: the runtime `.if` / `.while` / `.repeat` of different `.include`d files no longer share their generated
 labels; before, a program with them in more than one file could branch into the wrong one ("branch too far").
@@ -116,6 +122,9 @@ the input (`--base-dir`), then in every `--search` folder.
 let prg = vma::build_with_files(&source, &vma::BuildOptions::default(), &vma::DirFiles { bases: vec![dir] })?;
 ```
 
+The methods of `asm::Assembler` take the program it was made from (`Assembler::new(&program)`); `fresh()` gives
+another assembler of the same program without expanding its macros and includes again.
+
 `build_result` adds what the app reads besides the PRG: the debugger files, the symbols, the
 laid-out lines, the written segments and the memory view; errors carry the app's translation key
 (`CompileError::key` / `params`). With `BuildOptions { verbose: true, .. }` it also writes the build report
@@ -123,7 +132,8 @@ laid-out lines, the written segments and the memory view; errors carry the app's
 
 ## Tests
 
-`cargo test` runs the unit tests. The byte-for-byte contract is checked in the Visual Assembler
+`cargo test` runs the unit tests, one of which checks that the parser's quick look at a line never skips a rule that
+matches it. The byte-for-byte contract is checked in the Visual Assembler
 repository: its golden corpus (`tests/vma-golden`, every sample, template, palette macro, opcode and
 the Kick fixtures) is built by the JavaScript compiler and by this CLI (`VMA_BIN=…/vma npm test`,
 `node scripts/vma-rust-report.js`).

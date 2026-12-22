@@ -187,9 +187,20 @@ pub fn error_json(e: &CompileError) -> serde_json::Value {
 /// block) — for a source the app generated from blocks (`_blockToExpertSourceLine`), whose own
 /// lines are the blocks' `_srcLine`.
 pub fn build_result(source: &str, options: &BuildOptions, files: &dyn FileProvider, source_path: &str, line_map: Option<&[i64]>) -> Result<BuildResult, CompileError> {
+    let program = load_program(source, files);
+    build_program(&asm::Assembler::new(&program), &program, source, options, source_path, line_map)
+}
+
+/// The blocks of a source, its files loaded.
+fn load_program(source: &str, files: &dyn FileProvider) -> Vec<parse::Block> {
     let mut program = parse::parse_expert_text(source);
     files::load_assets(&mut program, files);
-    let (built, info, origin) = prg::build_prg_debug(&program, options.basic_stub)?;
+    program
+}
+
+/// `build_result` of a parsed program (`base`: its assembler, only its `fresh` ones are used).
+fn build_program(base: &asm::Assembler, program: &[parse::Block], source: &str, options: &BuildOptions, source_path: &str, line_map: Option<&[i64]>) -> Result<BuildResult, CompileError> {
+    let (built, info, origin) = prg::build_prg_debug_with(base, program, options.basic_stub)?;
     let debug = match line_map {
         None => debug::debug_files(&info, origin, source_path),
         Some(map) => {
@@ -220,8 +231,8 @@ pub fn build_result(source: &str, options: &BuildOptions, files: &dyn FileProvid
         }
     };
     let symbols = debug::sorted_symbols(&info);
-    let mut assembler = asm::Assembler::new(&program);
-    let memory = assembler.memory_info(&program, prg::origin_of(&program)).ok();
+    let mut assembler = base.fresh();
+    let memory = assembler.memory_info(program, prg::origin_of(program)).ok();
     let (constants, macros, defines) = assembler.counts();
     let mut files: Vec<String> = Vec::new();
     for f in info.lines.iter().filter_map(|l| l.file.as_ref()) {
@@ -246,14 +257,14 @@ pub fn build_result(source: &str, options: &BuildOptions, files: &dyn FileProvid
 /// (flags: 1 = skipped, 2 = from a macro; -1 = none), `files` (the included files `file` indexes),
 /// `labels` [[name, value]] (the layout's labels, in order) and `listOrigin`.
 pub fn analyze(source: &str, options: &BuildOptions, files: &dyn FileProvider, source_path: &str, line_map: Option<&[i64]>) -> serde_json::Value {
-    let mut out = match build_result(source, options, files, source_path, line_map) {
+    let program = load_program(source, files);
+    let base = asm::Assembler::new(&program);
+    let mut out = match build_program(&base, &program, source, options, source_path, line_map) {
         Ok(r) => r.to_json(),
         Err(e) => error_json(&e),
     };
-    let mut program = parse::parse_expert_text(source);
-    files::load_assets(&mut program, files);
     let origin = prg::code_origin(&program, options.basic_stub);
-    let mut assembler = asm::Assembler::new(&program);
+    let mut assembler = base.fresh();
     let listed = assembler.listing(&program, origin, true);
     let mut file_names: Vec<String> = Vec::new();
     let listing: Vec<serde_json::Value> = match &listed {
@@ -297,7 +308,7 @@ pub fn analyze(source: &str, options: &BuildOptions, files: &dyn FileProvider, s
         obj.insert("listOrigin".into(), serde_json::json!(origin));
         // the memory panel also while the build fails
         if obj.get("memory").map_or(true, |m| m.is_null()) {
-            let memory = asm::Assembler::new(&program).memory_info(&program, prg::origin_of(&program)).ok().map(|m| memory_json(&m));
+            let memory = base.fresh().memory_info(&program, prg::origin_of(&program)).ok().map(|m| memory_json(&m));
             obj.insert("memory".into(), memory.unwrap_or(serde_json::Value::Null));
         }
         if let Err(e) = &listed {
@@ -309,15 +320,13 @@ pub fn analyze(source: &str, options: &BuildOptions, files: &dyn FileProvider, s
 
 /// VMA source → the image alone at its first ORG (no BASIC stub): a Kick project's extra output.
 pub fn build_raw(source: &str, files: &dyn FileProvider) -> Result<Built, CompileError> {
-    let mut program = parse::parse_expert_text(source);
-    files::load_assets(&mut program, files);
+    let program = load_program(source, files);
     prg::build_prg_raw(&program)
 }
 
 /// VMA source → PRG and its start address (what the app's Run / Build use).
 pub fn build_full(source: &str, options: &BuildOptions, files: &dyn FileProvider) -> Result<Built, CompileError> {
-    let mut program = parse::parse_expert_text(source);
-    files::load_assets(&mut program, files);
+    let program = load_program(source, files);
     prg::build_prg_full(&program, options.basic_stub)
 }
 

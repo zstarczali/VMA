@@ -1,6 +1,6 @@
 # VMA — Visual Macro Assembler
 
-**Nyelvi kézikönyv · 2.8.0-s verzió**
+**Nyelvi kézikönyv · 2.8.1-es verzió**
 
 A VMA a [C64 Visual Assembler](https://github.com/zstarczali/VisualAssembler) 6502 / 6510 assemblere — az Expert mód
 nyelve, és az a szöveg, amiként a blokkprogramok leíródnak. Ez a kézikönyv a nyelvet írja le; a szerkesztő, a
@@ -3018,6 +3018,13 @@ A VMA bájtra azonosan hozza a C64 Visual Assembler fordítóját, az egyenetlen
 - A `.chardef` bájtjai hexák (`129` = `$129`, hiba).
 - A futásidejű `.if` / `.while` / `.until` nem immediate operandusa címként olvasódik: a `%bin` hiba, a `10` hexa (`$0010`).
 - A DELAY segédrutin a layout utolsó sora és minden adatszakasz után kerül — kihagyott (`.if 0`) DELAY esetén is.
+
+A 2.8.1-ben javítva: a `.byte` / `.word` lista egy számában álló, nem ASCII karaktertől (`$1é`) a fordító összeomolhatott.
+A 2.8.1 gyorsabb is — leginkább sok makróhívásnál, `.const` kifejezéseknél és a kifejezéses, hosszú `.fill`-nél —, és
+ugyanazokat a bájtokat írja.
+
+A 2.8-ban javítva: a különböző beemelt fájlok futásidejű `.if` / `.while` / `.repeat` blokkjai közös generált címkéket
+kaptak, ezért egy elágazás a rossz fájlba ugorhatott („branch too far”).
 
 A 2.1-ben javítva (korábban rossz kódot adtak vagy hibára futottak): a zero page `.const` / `.var` operandus, a
 `JMP (címke)`, az `lda $1234+1`, a makróban hívott makró, a feloldatlan TURBO_SET / SPRITE_ANIM érték (most hiba),
