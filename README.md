@@ -1,6 +1,6 @@
 # VMA - Visual Macro Assembler
 <p align="center">
-  <img src="assets/logo.png" alt="Visual Macro Assembler C64 banner" width="30%">
+  <img src="assets/logo.png" alt="VMA logo" width="45%">
 </p>
 <!-- badges:start -->
 <p align="center">
